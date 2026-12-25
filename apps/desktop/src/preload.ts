@@ -30,6 +30,7 @@ import {
   BB_DESKTOP_INFO_CHANGED_CHANNEL,
   BB_DESKTOP_INSTALL_UPDATE_CHANNEL,
   BB_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  BB_DESKTOP_SELECT_SERVER_CHANNEL,
   BB_DESKTOP_SET_THEME_CHANNEL,
 } from "./desktop-update-ipc.js";
 import {
@@ -254,6 +255,9 @@ const bbDesktopApi: BbDesktopApi = {
     return currentInfo.pendingVersion;
   },
   platform: "macos",
+  get servers() {
+    return currentInfo.servers;
+  },
   get updateAvailable() {
     return currentInfo.updateAvailable;
   },
@@ -307,6 +311,9 @@ const bbDesktopApi: BbDesktopApi = {
   },
   openExternalUrl(url: string): void {
     ipcRenderer.send(BB_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
+  },
+  async selectServer(serverId: string): Promise<void> {
+    await ipcRenderer.invoke(BB_DESKTOP_SELECT_SERVER_CHANNEL, serverId);
   },
   setTheme(theme: BbDesktopTheme): void {
     ipcRenderer.send(BB_DESKTOP_SET_THEME_CHANNEL, theme);

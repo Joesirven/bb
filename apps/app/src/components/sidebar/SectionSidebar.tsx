@@ -14,6 +14,7 @@ import {
   useCloseMobileSidebar,
 } from "@/components/ui/sidebar.js";
 import { SidebarHistoryNavigationControls } from "@/components/sidebar/SidebarHistoryNavigationControls";
+import { SidebarServerToggle } from "@/components/sidebar/SidebarServerToggle";
 import { PROJECT_LIST_ACTION_BUTTON_CLASS } from "@/components/sidebar/ProjectList";
 import { SIDEBAR_STANDARD_ROW_PADDING_CLASS } from "@/components/sidebar/sidebarRowClasses";
 import { CHROME_SECTION_LABEL_CLASS } from "@/components/ui/chromeStyleTokens";
@@ -108,10 +109,16 @@ export function SectionSidebar({
           data-testid={`${testIdPrefix}-sidebar-top-reserve-row`}
           className={cn(
             CHROME_ROW_CLASS,
-            "shrink-0 justify-end px-2",
+            "shrink-0 justify-end gap-1 px-2",
             usesDesktopChrome && MACOS_WINDOW_DRAG_CLASS,
           )}
         >
+          <SidebarServerToggle
+            className={cn(
+              "group-data-[collapsible=icon]:hidden",
+              usesDesktopChrome && MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
+            )}
+          />
           <SidebarHistoryNavigationControls
             onNavigate={closeOnMobile}
             className={cn(

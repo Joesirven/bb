@@ -14,6 +14,15 @@ export type BbDesktopDownloadState = z.infer<
   typeof bbDesktopDownloadStateSchema
 >;
 
+export const bbDesktopServerSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    selected: z.boolean(),
+  })
+  .strict();
+export type BbDesktopServer = z.infer<typeof bbDesktopServerSchema>;
+
 export const bbDesktopInfoSchema = z.object({
   /**
    * Native updater state. Older desktop shells omit this field, which means
@@ -98,6 +107,12 @@ export interface BbDesktopApi extends BbDesktopInfo {
    * No-op on the web build where `window.bbDesktop` is undefined.
    */
   openExternalUrl(url: string): void;
+  /**
+   * Switch this desktop app to another server from `BbDesktopInfo.servers`.
+   * The window reloads against the selected server. Optional for desktop
+   * shells that predate the in-app server toggle.
+   */
+  selectServer?(serverId: string): Promise<void>;
   /**
    * Push the renderer's theme preference to the Electron main process so the
    * NSWindow appearance — traffic lights and inactive title-bar chrome —

@@ -29,6 +29,7 @@ import { PluginNavSidebarItems } from "@/components/plugin/PluginNavSidebarItems
 import { PluginSidebarFooterActions } from "@/components/plugin/PluginSidebarFooterActions";
 import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
 import { SidebarHistoryNavigationControls } from "./SidebarHistoryNavigationControls";
+import { SidebarServerToggle } from "./SidebarServerToggle";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
 import {
   CHROME_ROW_CLASS,
@@ -389,10 +390,16 @@ export function AppSidebar({
             data-testid="app-sidebar-top-reserve-row"
             className={cn(
               CHROME_ROW_CLASS,
-              "shrink-0 justify-end px-2",
+              "shrink-0 justify-end gap-1 px-2",
               usesDesktopChrome && MACOS_WINDOW_DRAG_CLASS,
             )}
           >
+            <SidebarServerToggle
+              className={cn(
+                "group-data-[collapsible=icon]:hidden",
+                usesDesktopChrome && MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
+              )}
+            />
             <SidebarHistoryNavigationControls
               onNavigate={closeOnMobile}
               className={cn(

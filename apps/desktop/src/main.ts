@@ -26,6 +26,7 @@ import type { AppKeybindings } from "@bb/domain";
 import {
   bbDesktopThemeSchema,
   type BbDesktopInfo,
+  type BbDesktopServer,
   type BbDesktopWindowState,
 } from "@bb/desktop-contract";
 import {
@@ -127,6 +128,7 @@ import {
   BB_DESKTOP_INFO_CHANGED_CHANNEL,
   BB_DESKTOP_INSTALL_UPDATE_CHANNEL,
   BB_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  BB_DESKTOP_SELECT_SERVER_CHANNEL,
   BB_DESKTOP_SET_THEME_CHANNEL,
 } from "./desktop-update-ipc.js";
 import {
@@ -376,10 +378,22 @@ function getDesktopVersion(version: string | undefined): string {
 }
 
 function getCurrentDesktopInfo(): BbDesktopInfo | null {
-  return mergeDesktopUpdateInfo({
+  const info = mergeDesktopUpdateInfo({
     autoInfo: desktopAutoUpdateService?.getInfo() ?? null,
     feedInfo: desktopUpdateService?.getInfo() ?? null,
   });
+  if (info === null) {
+    return null;
+  }
+  return { ...info, servers: listDesktopServers() };
+}
+
+function listDesktopServers(): BbDesktopServer[] {
+  return buildMenuServerItems().map((item) => ({
+    id: item.id,
+    name: item.name,
+    selected: item.checked,
+  }));
 }
 
 function isRegisteredApplicationWindow(browserWindow: BrowserWindow): boolean {
@@ -739,6 +753,7 @@ function installCurrentApplicationMenu(): void {
 
 function refreshApplicationMenu(): void {
   installCurrentApplicationMenu();
+  sendDesktopInfoChanged();
 }
 
 function setCurrentRuntime(runtime: DesktopRuntime | null): void {
@@ -1553,6 +1568,18 @@ function registerDesktopUpdateIpc(): void {
   // traffic lights and inactive title-bar chrome — follows an explicit bb
   // theme or the OS when set to system. `themeSource` is app-global so a
   // single assignment covers every BrowserWindow, including the log viewer.
+  ipcMain.handle(
+    BB_DESKTOP_SELECT_SERVER_CHANNEL,
+    async (_event, payload: unknown) => {
+      if (
+        typeof payload !== "string" ||
+        !listDesktopServers().some((server) => server.id === payload)
+      ) {
+        return;
+      }
+      await setActiveServerTarget(payload);
+    },
+  );
   ipcMain.on(BB_DESKTOP_SET_THEME_CHANNEL, (_event, payload: unknown) => {
     const parsed = bbDesktopThemeSchema.safeParse(payload);
     if (!parsed.success) {
