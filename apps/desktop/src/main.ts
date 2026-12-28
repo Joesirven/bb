@@ -35,6 +35,7 @@ import {
   bbDesktopTraySetEnabledRequestSchema,
   bbDesktopTraySetStateRequestSchema,
   type BbDesktopInfo,
+  type BbDesktopServer,
   type BbDesktopWindowState,
 } from "@bb/desktop-contract";
 import {
@@ -176,6 +177,7 @@ import {
   BB_DESKTOP_INFO_CHANGED_CHANNEL,
   BB_DESKTOP_INSTALL_UPDATE_CHANNEL,
   BB_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  BB_DESKTOP_SELECT_SERVER_CHANNEL,
   BB_DESKTOP_SET_THEME_CHANNEL,
 } from "./desktop-update-ipc.js";
 import {
@@ -508,7 +510,16 @@ function getCurrentDesktopInfo(): BbDesktopInfo | null {
   return {
     ...info,
     serverDaemonLogsAvailable: shouldEnableServerDaemonLogsMenu(),
+    servers: listDesktopServers(),
   };
+}
+
+function listDesktopServers(): BbDesktopServer[] {
+  return buildMenuServerItems(listMenuConnectServers()).map((item) => ({
+    id: item.id,
+    name: item.name,
+    selected: item.checked,
+  }));
 }
 
 function resolveApplicationWindow(
@@ -866,6 +877,7 @@ function refreshApplicationMenu(): void {
     serverDaemonLogsMenuEnabled: shouldEnableServerDaemonLogsMenu(),
     servers: buildMenuServerItems(connectServers),
   });
+  sendDesktopInfoChanged();
 }
 
 function setCurrentRuntime(runtime: DesktopRuntime | null): void {
@@ -1941,6 +1953,18 @@ function registerDesktopUpdateIpc(): void {
   ipcMain.handle(BB_DESKTOP_OPEN_SERVER_DAEMON_LOGS_CHANNEL, async () => {
     await openServerDaemonLogs();
   });
+  ipcMain.handle(
+    BB_DESKTOP_SELECT_SERVER_CHANNEL,
+    async (_event, payload: unknown) => {
+      if (
+        typeof payload !== "string" ||
+        !listDesktopServers().some((server) => server.id === payload)
+      ) {
+        return;
+      }
+      await setActiveServerTarget(payload);
+    },
+  );
   ipcMain.handle(BB_DESKTOP_CHECK_FOR_UPDATES_CHANNEL, async () => {
     await Promise.all([
       desktopUpdateService?.checkForUpdates() ?? Promise.resolve(null),

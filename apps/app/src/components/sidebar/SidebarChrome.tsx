@@ -9,6 +9,7 @@ import {
   shouldUseMacosDesktopChrome,
 } from "@/lib/bb-desktop";
 import { SidebarHistoryNavigationControls } from "./SidebarHistoryNavigationControls";
+import { SidebarServerToggle } from "./SidebarServerToggle";
 
 export function SidebarTopReserveRow({ testId }: { testId: string }) {
   const closeOnMobile = useCloseMobileSidebar();
@@ -20,10 +21,16 @@ export function SidebarTopReserveRow({ testId }: { testId: string }) {
       data-testid={testId}
       className={cn(
         CHROME_ROW_CLASS,
-        "shrink-0 justify-end px-2",
+        "shrink-0 justify-end gap-1 px-2",
         usesDesktopChrome && MACOS_WINDOW_DRAG_CLASS,
       )}
     >
+      <SidebarServerToggle
+        className={cn(
+          "group-data-[collapsible=icon]:hidden",
+          usesDesktopChrome && MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
+        )}
+      />
       <SidebarHistoryNavigationControls
         onNavigate={closeOnMobile}
         className={

@@ -14,6 +14,15 @@ const bbDesktopDownloadStateSchema = z.enum([
   "failed",
 ]);
 
+export const bbDesktopServerSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    selected: z.boolean(),
+  })
+  .strict();
+export type BbDesktopServer = z.infer<typeof bbDesktopServerSchema>;
+
 export const bbDesktopInfoSchema = z.object({
   downloadState: bbDesktopDownloadStateSchema.optional(),
   lastCheckedAt: isoUtcDateTimeSchema.nullable(),
@@ -21,6 +30,11 @@ export const bbDesktopInfoSchema = z.object({
   pendingVersion: z.string().min(1).nullable(),
   platform: bbDesktopVersionFeedPlatformSchema,
   serverDaemonLogsAvailable: z.boolean().optional(),
+  /**
+   * Servers this desktop app can switch the window to, in Server menu order.
+   * Older desktop shells omit this field: they have no in-app server toggle.
+   */
+  servers: z.array(bbDesktopServerSchema).optional(),
   updateAvailable: z.boolean(),
   updateDownloaded: z.boolean(),
   version: z.string().min(1),
@@ -65,5 +79,11 @@ export interface BbDesktopApi extends BbDesktopInfo {
   ): BbDesktopInfoUnsubscribe;
   openExternalUrl(url: string): void;
   openServerDaemonLogs?(): Promise<void>;
+  /**
+   * Switch this desktop app to another server from `BbDesktopInfo.servers`.
+   * The window reloads against the selected server. Optional for desktop
+   * shells that predate the in-app server toggle.
+   */
+  selectServer?(serverId: string): Promise<void>;
   setTheme(theme: BbDesktopTheme): void;
 }
