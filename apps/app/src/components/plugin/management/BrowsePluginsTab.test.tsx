@@ -2,9 +2,74 @@
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import type {
+  PluginCatalogSearchData,
+  PluginCatalogSearchEntry,
+} from "@/hooks/queries/plugin-catalog-queries";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { BrowsePluginsTab } from "./BrowsePluginsTab";
+
+vi.mock("@/components/plugin/PluginNewThreadComposer", () => ({
+  PluginNewThreadComposer: ({ initialPrompt }: { initialPrompt?: string }) => (
+    <div data-testid="inline-composer">{initialPrompt}</div>
+  ),
+}));
+
+const MEMORY_ENTRY: PluginCatalogSearchEntry = {
+  entryId: "memory",
+  pluginId: "memory",
+  displayName: "Memory",
+  description: "Durable memory for agents.",
+  icon: "Brain",
+  iconUrl: null,
+  iconTinted: false,
+  categoryId: "memory-and-context",
+  category: "Memory & Context",
+  screenshots: [],
+  collections: [],
+  publishedAt: "2026-08-20T00:00:00Z",
+  source: "builtin:memory",
+  repositoryUrl: null,
+  marketplace: "bb-official",
+  marketplaceDisplayName: "BB Official",
+  publisherKey: "bb-official",
+  publisherLabel: "BB Official",
+  official: true,
+  author: {
+    name: "BB",
+    github: "get-bb",
+    url: "https://github.com/get-bb",
+  },
+  installed: false,
+  installs: 4_210,
+  compatible: true,
+  incompatibleReason: null,
+};
+
+const SECURITY_ENTRY: PluginCatalogSearchEntry = {
+  ...MEMORY_ENTRY,
+  entryId: "security",
+  pluginId: "security",
+  displayName: "Security",
+  description: "Protect agent work.",
+  categoryId: "security",
+  category: "Security",
+  publishedAt: undefined,
+  installs: 900,
+};
+
+const TASKS_ENTRY: PluginCatalogSearchEntry = {
+  ...MEMORY_ENTRY,
+  entryId: "tasks",
+  pluginId: "tasks",
+  displayName: "Tasks",
+  description: "Track work.",
+  categoryId: "tasks-and-workflows",
+  category: "Tasks & Workflows",
+  publishedAt: "2026-08-25T00:00:00Z",
+  installs: null,
+};
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -13,461 +78,519 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-const MEMORY_ENTRY: PluginCatalogSearchEntry = {
-  entryId: "memory",
-  pluginId: "memory",
-  displayName: "Memory",
-  description: "Provider-independent durable memory for agents.",
-  icon: "Brain",
-  category: "Context & knowledge",
-  source: "builtin:memory",
-  installed: false,
-  compatible: true,
-  incompatibleReason: null,
-};
+function stubCatalog(data: PluginCatalogSearchData) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("/api/v1/plugin-catalog/search")) {
+        return jsonResponse({
+          results: data.entries,
+          collections: data.collections,
+        });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    }),
+  );
+}
 
-const CATALOG_STATUS = {
-  pluginCount: 13,
-  includedPluginCount: 8,
-  optionalPluginCount: 5,
-};
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location-search">{location.search}</output>;
+}
 
-const INCOMPATIBLE_ENTRY: PluginCatalogSearchEntry = {
-  ...MEMORY_ENTRY,
-  entryId: "future-memory",
-  pluginId: "future-memory",
-  displayName: "Future Memory",
-  compatible: false,
-  incompatibleReason: "Requires a newer BB version",
-};
+function renderBrowse(
+  data: PluginCatalogSearchData,
+  initialEntry = "/plugins",
+  onInstall = vi.fn(),
+  onOpenPlugin = vi.fn(),
+) {
+  stubCatalog(data);
+  const { wrapper } = createQueryClientTestHarness();
+  render(
+    <MemoryRouter initialEntries={[initialEntry]}>
+      <BrowsePluginsTab
+        onInstall={onInstall}
+        onOpenPlugin={onOpenPlugin}
+        onInstallFromSource={() => undefined}
+      />
+      <LocationProbe />
+    </MemoryRouter>,
+    { wrapper },
+  );
+  return { onInstall, onOpenPlugin };
+}
 
-const GITHUB_ENTRY: PluginCatalogSearchEntry = {
-  ...MEMORY_ENTRY,
-  entryId: "github",
-  pluginId: "github",
-  displayName: "GitHub",
-  description: "Browse GitHub issues and pull requests in BB.",
-  icon: "Github",
-  category: "Developer tools",
-  source: "builtin:github",
-};
-
-const INSTALLED_MEMORY_PLUGIN = {
-  id: "memory",
-  source: "builtin:memory",
-  rootDir: "/plugins/memory",
-  version: "0.1.0",
-  provenance: "catalog",
-  isOrphanedBuiltin: false,
-  catalogEntryId: "memory",
-  sourceDisplay: "BB Official · Memory",
-  updateState: {},
-  enabled: true,
-  description: MEMORY_ENTRY.description,
-  name: MEMORY_ENTRY.displayName,
-  icon: MEMORY_ENTRY.icon,
-  status: "running",
-  statusDetail: null,
-  handlerStats: { count: 0, totalMs: 0, maxMs: 0, errorCount: 0 },
-  services: [],
-  schedules: [],
-  cliCommand: null,
-  hasSettings: false,
-  app: { hasApp: false, bundle: null },
-  logoUrl: null,
-  logoDarkUrl: null,
-};
+function cardOrder(): string[] {
+  return [
+    ...document.querySelectorAll<HTMLButtonElement>(
+      'button[aria-label^="Open "][aria-label$=" details"]',
+    ),
+  ].map((button) => button.getAttribute("aria-label") ?? "");
+}
 
 afterEach(() => {
   cleanup();
-  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("BrowsePluginsTab", () => {
-  it("sorts by plugin name ascending by default and reverses direction", async () => {
-    const entries = [
-      { ...MEMORY_ENTRY, displayName: "Zulu" },
-      { ...GITHUB_ENTRY, displayName: "Alpha" },
-      { ...INCOMPATIBLE_ENTRY, displayName: "Middle" },
-    ];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugin-catalog") {
-          return jsonResponse({ catalog: CATALOG_STATUS });
-        }
-        if (url === "/api/v1/plugin-catalog/search?q=") {
-          return jsonResponse({ results: entries });
-        }
-        if (url === "/api/v1/plugins") {
-          return jsonResponse({ enabled: true, plugins: [] });
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      }),
-    );
-
-    const { wrapper } = createQueryClientTestHarness();
-    render(<BrowsePluginsTab onInstall={() => {}} onOpenPlugin={() => {}} />, {
-      wrapper,
+  it("shows collection shelves before category shelves", async () => {
+    renderBrowse({
+      entries: [
+        {
+          ...MEMORY_ENTRY,
+          collections: [{ id: "new-and-notable", rank: 1 }],
+        },
+        SECURITY_ENTRY,
+        {
+          ...TASKS_ENTRY,
+          collections: [{ id: "new-and-notable", rank: 0 }],
+        },
+      ],
+      collections: [
+        {
+          id: "new-and-notable",
+          displayName: "New & notable",
+          pluginIds: ["tasks", "memory"],
+        },
+      ],
     });
 
-    expect(await screen.findByText("Alpha")).toBeTruthy();
-    const cardOrder = () =>
-      [
-        ...document.querySelectorAll<HTMLButtonElement>(
-          'button[aria-label^="Open "][aria-label$=" details"]',
-        ),
-      ].map((button) => button.getAttribute("aria-label"));
-    expect(cardOrder()).toEqual([
-      "Open Alpha details",
-      "Open Middle details",
-      "Open Zulu details",
+    await screen.findByRole("heading", { name: "New & notable" });
+    const labels = [
+      ...document.querySelectorAll("[data-testid='plugin-browse-shelves'] h2"),
+    ].map((heading) => heading.textContent);
+    expect(labels).toEqual([
+      "New & notable",
+      "Memory & Context",
+      "Security",
+      "Tasks & Workflows",
     ]);
-
-    const sortTrigger = screen.getByRole("button", {
-      name: "Sort: Plugin name, ascending",
-    });
-    expect(sortTrigger.querySelector('[data-icon="ArrowUpDown"]')).toBeTruthy();
-    fireEvent.pointerDown(sortTrigger);
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "Plugin name" }));
-    expect(cardOrder()).toEqual([
-      "Open Zulu details",
-      "Open Middle details",
-      "Open Alpha details",
-    ]);
-  });
-
-  it("renders every catalog entry once and filters the grid by category", async () => {
-    const entries = Array.from(
-      { length: CATALOG_STATUS.pluginCount },
-      (_, index) => ({
-        ...MEMORY_ENTRY,
-        entryId: `official-${index + 1}`,
-        pluginId: `official-${index + 1}`,
-        displayName: `Official ${index + 1}`,
-        category: index % 2 === 0 ? "Context & knowledge" : "Developer tools",
-      }),
-    );
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugin-catalog") {
-          return jsonResponse({ catalog: CATALOG_STATUS });
-        }
-        if (url === "/api/v1/plugin-catalog/search?q=") {
-          return jsonResponse({ results: entries });
-        }
-        if (url === "/api/v1/plugins") {
-          return jsonResponse({ enabled: true, plugins: [] });
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      }),
-    );
-
-    const { wrapper } = createQueryClientTestHarness();
-    const { container } = render(
-      <BrowsePluginsTab onInstall={() => {}} onOpenPlugin={() => {}} />,
-      { wrapper },
-    );
-
-    // An open Radix menu marks the grid aria-hidden, so count cards in the DOM.
-    const cardCount = () =>
-      container.querySelectorAll('[aria-label^="Open Official "]').length;
-
-    expect(await screen.findByText("Official 1")).toBeTruthy();
-    expect(cardCount()).toBe(CATALOG_STATUS.pluginCount);
-    // Category is a toolbar multi-select, not a pill row, so the browse page
-    // keeps one flush content band.
-    expect(
-      screen.queryByRole("radiogroup", { name: "Filter plugins by category" }),
-    ).toBeNull();
-    const categoryTrigger = screen.getByRole("button", { name: "Category" });
-    fireEvent.pointerDown(categoryTrigger);
-    // No explicit "All" row: an empty selection already means every category.
-    expect(screen.queryByRole("menuitemcheckbox", { name: "All" })).toBeNull();
-
-    fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Developer tools" }),
-    );
-    expect(cardCount()).toBe(6);
-    expect(
-      container.querySelector('[aria-label="Open Official 1 details"]'),
-    ).toBeNull();
-
-    // Selections accumulate rather than replace.
-    fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Context & knowledge" }),
-    );
-    expect(cardCount()).toBe(CATALOG_STATUS.pluginCount);
-
-    // Clearing every category returns to unfiltered, not empty.
-    fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Developer tools" }),
-    );
-    fireEvent.click(
-      screen.getByRole("menuitemcheckbox", { name: "Context & knowledge" }),
-    );
-    expect(cardCount()).toBe(CATALOG_STATUS.pluginCount);
+    expect(screen.getAllByText("Memory")).toHaveLength(2);
     expect(screen.queryByText("BB Official plugins")).toBeNull();
   });
 
-  it("shows the official plugins and entries", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugin-catalog") {
-          return jsonResponse({ catalog: CATALOG_STATUS });
-        }
-        if (url === "/api/v1/plugin-catalog/search?q=") {
-          return jsonResponse({
-            results: [MEMORY_ENTRY, INCOMPATIBLE_ENTRY, GITHUB_ENTRY],
-          });
-        }
-        if (url === "/api/v1/plugins") {
-          return jsonResponse({ enabled: true, plugins: [] });
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      }),
+  it("round trips the search parameter", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY], collections: [] },
+      "/plugins?query=Mem",
     );
 
-    const onInstall = vi.fn();
+    const search = await screen.findByRole("textbox", {
+      name: "Search plugins",
+    });
+    expect((search as HTMLInputElement).value).toBe("Mem");
+    fireEvent.change(search, { target: { value: "Memory" } });
+
+    const params = new URLSearchParams(
+      screen.getByTestId("location-search").textContent ?? "",
+    );
+    expect(params.get("query")).toBe("Memory");
+  });
+
+  it("routes the card author name and preserves the Browse filters", async () => {
     const onOpenPlugin = vi.fn();
-    const { wrapper } = createQueryClientTestHarness();
-    render(
-      <BrowsePluginsTab onInstall={onInstall} onOpenPlugin={onOpenPlugin} />,
-      { wrapper },
+    renderBrowse(
+      { entries: [MEMORY_ENTRY], collections: [] },
+      "/plugins?category=memory-and-context&sort=recently-added",
+      vi.fn(),
+      onOpenPlugin,
     );
 
-    expect(await screen.findByText("Memory")).toBeTruthy();
-    const memoryCard = (await screen.findByText("Memory")).closest("div");
-    expect(memoryCard).not.toBeNull();
-    // Scoped to the card on purpose: INCOMPATIBLE_ENTRY spreads MEMORY_ENTRY
-    // and inherits its Brain icon, so a document-wide lookup passes even when
-    // the Memory card renders no leading icon at all.
-    expect(
-      (memoryCard as HTMLElement).querySelector('[data-icon="Brain"]'),
-    ).not.toBeNull();
-    expect(
-      screen.getByRole("textbox", { name: "Search plugins" }),
-    ).toBeTruthy();
-    const githubGrid = screen
-      .getByRole("button", { name: "Open GitHub details" })
-      .closest('[class*="auto-fill"]');
-    expect(githubGrid?.className).toContain("auto-fill");
-    expect(githubGrid?.className).toContain("18rem");
-    const githubCard = screen
-      .getByRole("button", { name: "Open GitHub details" })
-      .closest(".group");
-    expect(githubCard?.className).toContain("min-h-20");
-    expect(githubCard?.className).toContain("p-2.5");
-    const memoryDescriptions = screen.getAllByText(MEMORY_ENTRY.description);
-    const githubDescription = screen.getByText(GITHUB_ENTRY.description);
-    for (const memoryDescription of memoryDescriptions) {
-      expect(memoryDescription.className).toContain("min-h-[2lh]");
-      expect(memoryDescription.parentElement?.className).toContain(
-        "line-clamp-2",
-      );
-    }
-    expect(githubDescription.className).toContain("min-h-[2lh]");
-    expect(screen.getByRole("button", { name: "Category" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { level: 2 })).toBeNull();
-    expect(screen.getByRole("button", { name: "Install Memory" })).toBeTruthy();
-    expect(screen.queryByText("BB Official plugins")).toBeNull();
+    fireEvent.click(await screen.findByRole("link", { name: "BB Official" }));
+    const params = new URLSearchParams(
+      screen.getByTestId("location-search").textContent ?? "",
+    );
+    expect(params.get("author")).toBe("11:bb-official:github:get-bb");
+    expect(params.getAll("category")).toEqual(["memory-and-context"]);
+    expect(params.get("sort")).toBe("recently-added");
+    expect(onOpenPlugin).not.toHaveBeenCalled();
+  });
 
-    expect(screen.queryByText(MEMORY_ENTRY.source)).toBeNull();
-    expect(screen.getByText("Requires a newer BB version")).toBeTruthy();
+  it("round trips repeatable category parameters", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY, SECURITY_ENTRY, TASKS_ENTRY], collections: [] },
+      "/plugins?category=memory-and-context&category=security",
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: "Filter plugins by category: Memory & Context, Security",
+    });
+    expect(trigger.textContent).toContain("2 categories");
+    fireEvent.click(trigger);
+    fireEvent.click(
+      await screen.findByRole("option", { name: /Tasks & Workflows/u }),
+    );
+
+    const params = new URLSearchParams(
+      screen.getByTestId("location-search").textContent ?? "",
+    );
+    expect(params.getAll("category")).toEqual([
+      "memory-and-context",
+      "security",
+      "tasks-and-workflows",
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: /Security/u }));
+    const nextParams = new URLSearchParams(
+      screen.getByTestId("location-search").textContent ?? "",
+    );
+    expect(nextParams.getAll("category")).toEqual([
+      "memory-and-context",
+      "tasks-and-workflows",
+    ]);
+  });
+
+  it("orders category options by the shelf category order", async () => {
+    renderBrowse({
+      entries: [
+        TASKS_ENTRY,
+        {
+          ...MEMORY_ENTRY,
+          entryId: "unknown",
+          pluginId: "unknown",
+          displayName: "Unknown",
+          categoryId: "unknown-category",
+          category: "Unknown Category",
+        },
+        {
+          ...MEMORY_ENTRY,
+          entryId: "uncategorized",
+          pluginId: "uncategorized",
+          displayName: "Uncategorized",
+          categoryId: undefined,
+          category: undefined,
+        },
+        SECURITY_ENTRY,
+        MEMORY_ENTRY,
+      ],
+      collections: [],
+    });
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Filter plugins by category: All categories",
+      }),
+    );
+    expect(
+      (await screen.findAllByRole("option")).map(
+        (option) => option.textContent,
+      ),
+    ).toEqual([
+      expect.stringContaining("Memory & Context"),
+      expect.stringContaining("Security"),
+      expect.stringContaining("Tasks & Workflows"),
+      expect.stringContaining("Unknown Category"),
+      expect.stringContaining("Uncategorized"),
+    ]);
+  });
+
+  it("disables the install sort when no listing publishes a count", async () => {
+    renderBrowse({
+      entries: [
+        { ...MEMORY_ENTRY, installs: null },
+        { ...SECURITY_ENTRY, installs: null },
+      ],
+      collections: [],
+    });
+
+    const sortTrigger = await screen.findByRole("button", {
+      name: "Sort: Featured",
+    });
+    fireEvent.pointerDown(sortTrigger);
     expect(
       screen
-        .getByRole("button", { name: "Install Future Memory" })
-        .hasAttribute("disabled"),
-    ).toBe(true);
+        .getByRole("menuitemradio", { name: "Most installed" })
+        .getAttribute("aria-disabled"),
+    ).toBe("true");
+  });
 
-    // The remote-catalog Refresh action is gone: plugins ship with the app.
-    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
-
-    const install = screen.getByRole("button", { name: "Install Memory" });
-    expect(install.className).toContain("w-7");
-    expect(install.querySelector('[data-icon="Download"]')).not.toBeNull();
-    fireEvent.pointerMove(install);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Install Memory",
+  it("sorts by install count and sinks uncounted entries in both directions", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY, SECURITY_ENTRY, TASKS_ENTRY], collections: [] },
+      "/plugins?sort=most-installed",
     );
-    fireEvent.click(install);
-    expect(onInstall).toHaveBeenCalledWith({
-      entryId: "memory",
-      displayName: "Memory",
-      icon: "Brain",
+
+    await screen.findByText("Memory");
+    expect(cardOrder()).toEqual([
+      "Open Memory details",
+      "Open Security details",
+      "Open Tasks details",
+    ]);
+    const trigger = screen.getByRole("button", {
+      name: "Sort: Most installed, descending",
     });
+    fireEvent.pointerDown(trigger);
     fireEvent.click(
-      screen.getByRole("button", { name: "Open Memory details" }),
+      screen.getByRole("menuitemradio", { name: "Most installed" }),
     );
-    expect(onOpenPlugin).toHaveBeenCalledWith("memory");
+    expect(cardOrder()).toEqual([
+      "Open Security details",
+      "Open Memory details",
+      "Open Tasks details",
+    ]);
+    expect(screen.getByText("Memory & Context")).toBeTruthy();
+  });
+
+  it("puts entries without a published date last in both directions", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY, SECURITY_ENTRY, TASKS_ENTRY], collections: [] },
+      "/plugins?sort=recently-added",
+    );
+
+    await screen.findByText("Memory");
+    expect(cardOrder()).toEqual([
+      "Open Tasks details",
+      "Open Memory details",
+      "Open Security details",
+    ]);
+    const trigger = screen.getByRole("button", {
+      name: "Sort: Recently added, descending",
+    });
+    fireEvent.pointerDown(trigger);
+    fireEvent.click(
+      screen.getByRole("menuitemradio", { name: "Recently added" }),
+    );
+    expect(cardOrder()).toEqual([
+      "Open Memory details",
+      "Open Tasks details",
+      "Open Security details",
+    ]);
+  });
+
+  it("clears a flat sort and restores the shelves", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY, SECURITY_ENTRY], collections: [] },
+      "/plugins?sort=most-installed",
+    );
+
+    const trigger = await screen.findByRole("button", {
+      name: "Sort: Most installed, descending",
+    });
+    expect(screen.queryByTestId("plugin-browse-shelves")).toBeNull();
+    fireEvent.pointerDown(trigger);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Featured" }));
+    expect(await screen.findByTestId("plugin-browse-shelves")).toBeTruthy();
+    const params = new URLSearchParams(
+      screen.getByTestId("location-search").textContent ?? "",
+    );
+    expect(params.has("sort")).toBe(false);
+    expect(params.has("direction")).toBe(false);
+  });
+
+  it("opens a category shelf route and returns to Browse", async () => {
+    const entries = Array.from({ length: 8 }, (_, index) => ({
+      ...MEMORY_ENTRY,
+      entryId: `memory-${index}`,
+      pluginId: `memory-${index}`,
+      displayName: `Memory ${index}`,
+    }));
+    renderBrowse({ entries, collections: [] });
+
+    await screen.findByTestId("plugin-browse-shelves");
+    expect(cardOrder()).toHaveLength(6);
+    fireEvent.click(
+      screen.getAllByRole("link", { name: "See all Memory & Context" })[0]!,
+    );
+    expect(cardOrder()).toHaveLength(8);
+    expect(screen.getByTestId("location-search").textContent).toBe(
+      "?shelf=category%3Amemory-and-context",
+    );
+    expect(
+      screen.getByRole("heading", { name: "Memory & Context 8 plugins" }),
+    ).toBeTruthy();
+    expect(screen.queryByTestId("plugin-browse-shelves")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^Filter plugins by category:/ }),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Browse plugins" }));
+    expect(await screen.findByTestId("plugin-browse-shelves")).toBeTruthy();
+    expect(cardOrder()).toHaveLength(6);
+    expect(
+      screen.getByRole("button", {
+        name: "Filter plugins by category: All categories",
+      }),
+    ).toBeTruthy();
+    expect(screen.getByTestId("location-search").textContent).toBe("");
+  });
+
+  it("loads a curated shelf directly and preserves its order", async () => {
+    const entries = Array.from({ length: 5 }, (_, index) => ({
+      ...MEMORY_ENTRY,
+      entryId: `memory-${index}`,
+      pluginId: `memory-${index}`,
+      displayName: `Memory ${index}`,
+      collections: [{ id: "new-and-notable", rank: 4 - index }],
+    }));
+    renderBrowse(
+      {
+        entries: [...entries, SECURITY_ENTRY],
+        collections: [
+          {
+            id: "new-and-notable",
+            displayName: "New & notable",
+            pluginIds: [...entries].reverse().map((entry) => entry.entryId),
+          },
+        ],
+      },
+      "/plugins?shelf=collection%3Anew-and-notable",
+    );
+
+    await screen.findByRole("heading", { name: "New & notable 5 plugins" });
+    expect(cardOrder()).toEqual(
+      [...entries]
+        .reverse()
+        .map((entry) => `Open ${entry.displayName} details`),
+    );
+    expect(screen.queryByText("Security")).toBeNull();
+    expect(screen.queryByTestId("plugin-browse-shelves")).toBeNull();
+  });
+
+  it("scopes a category page to its category and restores Browse filters on return", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY, SECURITY_ENTRY], collections: [] },
+      "/plugins?shelf=category%3Amemory-and-context&category=security",
+    );
+    await screen.findByRole("heading", { name: "Memory & Context 1 plugin" });
+    expect(cardOrder()).toEqual(["Open Memory details"]);
+    fireEvent.click(screen.getByRole("link", { name: "Browse plugins" }));
+    expect(screen.getByTestId("location-search").textContent).toBe(
+      "?category=security",
+    );
+  });
+
+  it("offers Browse when a shelf address does not exist", async () => {
+    renderBrowse(
+      { entries: [MEMORY_ENTRY], collections: [] },
+      "/plugins?shelf=collection%3Amissing",
+    );
+    await screen.findByText("Shelf not found.");
+    expect(
+      screen.getByRole("link", { name: "Browse plugins" }).getAttribute("href"),
+    ).toBe("/plugins");
   });
 
   it("uses the shared error state and retries catalog searches", async () => {
     let searchAttempts = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugin-catalog") {
-          return jsonResponse({ catalog: CATALOG_STATUS });
-        }
-        if (url === "/api/v1/plugin-catalog/search?q=") {
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).startsWith("/api/v1/plugin-catalog/search")) {
           searchAttempts += 1;
           return searchAttempts === 1
             ? jsonResponse({ error: "unavailable" }, 503)
-            : jsonResponse({ results: [MEMORY_ENTRY] });
-        }
-        if (url === "/api/v1/plugins") {
-          return jsonResponse({ enabled: true, plugins: [] });
+            : jsonResponse({ results: [MEMORY_ENTRY], collections: [] });
         }
         return jsonResponse({ error: "not found" }, 404);
       }),
     );
-
     const { wrapper } = createQueryClientTestHarness();
-    render(<BrowsePluginsTab onInstall={() => {}} onOpenPlugin={() => {}} />, {
-      wrapper,
-    });
+    render(
+      <MemoryRouter>
+        <BrowsePluginsTab
+          onInstall={() => undefined}
+          onOpenPlugin={() => undefined}
+          onInstallFromSource={() => undefined}
+        />
+      </MemoryRouter>,
+      { wrapper },
+    );
 
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "BB's official plugins are unavailable.",
+      "The plugin catalog is not available.",
     );
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-
     expect(await screen.findByText("Memory")).toBeTruthy();
     expect(searchAttempts).toBe(2);
   });
 
   it("marks installed entries instead of offering install", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugin-catalog") {
-          return jsonResponse({ catalog: CATALOG_STATUS });
-        }
-        if (url === "/api/v1/plugin-catalog/search?q=") {
-          return jsonResponse({
-            results: [{ ...MEMORY_ENTRY, installed: true }],
-          });
-        }
-        if (url === "/api/v1/plugins") {
-          return jsonResponse({
-            enabled: true,
-            plugins: [INSTALLED_MEMORY_PLUGIN],
-          });
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      }),
-    );
-
-    const { wrapper } = createQueryClientTestHarness();
-    const onOpenPlugin = vi.fn();
-    render(
-      <BrowsePluginsTab onInstall={() => {}} onOpenPlugin={onOpenPlugin} />,
-      { wrapper },
-    );
-
-    const installed = await screen.findByRole("button", {
-      name: "Uninstall Memory",
+    renderBrowse({
+      entries: [{ ...MEMORY_ENTRY, installed: true }],
+      collections: [],
     });
-    expect(installed.className).toContain("w-7");
-    fireEvent.pointerMove(installed);
-    expect((await screen.findByRole("tooltip")).textContent).toBe(
-      "Uninstall Memory",
-    );
-    expect(installed.querySelector('[data-icon="Download"]')).not.toBeNull();
-    expect(installed.querySelector('[data-icon="Check"]')).toBeNull();
-    // The installed state reads as a plain success-tinted glyph: no outline,
-    // no fill, at rest or on hover/focus.
-    // Tokenize: `toContain` also matches inside the hover:/focus-visible:
-    // twins, which would leave the resting state unverified.
-    const installedClasses = new Set(installed.className.split(/\s+/));
-    for (const restingClass of ["border-transparent", "bg-transparent"]) {
-      expect(installedClasses.has(restingClass)).toBe(true);
-    }
-    for (const variantClass of [
-      "hover:border-transparent",
-      "hover:bg-transparent",
-      "focus-visible:border-transparent",
-      "focus-visible:bg-transparent",
-    ]) {
-      expect(installedClasses.has(variantClass)).toBe(true);
-    }
-    // Tokenized for the same reason as the border/bg checks above: the resting
-    // tint IS the feature here, and `toContain` would be satisfied by the
-    // hover:/focus-visible: twins alone, leaving it unverified.
-    const successTint =
-      "text-[color:color-mix(in_oklab,var(--success)_72%,var(--ink))]";
-    expect(installedClasses.has(successTint)).toBe(true);
-    expect(installedClasses.has(`hover:${successTint}`)).toBe(true);
-    expect(installedClasses.has(`focus-visible:${successTint}`)).toBe(true);
-    expect(installedClasses.has("text-success-foreground")).toBe(false);
-    expect(installedClasses.has("hover:text-foreground")).toBe(false);
-    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
-    fireEvent.click(installed);
-    expect(
-      screen.getByRole("heading", { name: "Uninstall Memory?" }),
-    ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open Memory details" }),
-    );
-    expect(onOpenPlugin).toHaveBeenCalledWith("memory");
+    const installed = await screen.findByLabelText("Installed");
+    expect(installed.textContent).toContain("Installed");
+    expect(installed.querySelector('[data-icon="Check"]')).toBeTruthy();
+    expect(screen.getByLabelText("4,210 installs")).toBeTruthy();
+    expect(installed.tagName).toBe("SPAN");
+    expect(
+      screen.queryByRole("button", { name: /Install Memory/u }),
+    ).toBeNull();
   });
 
-  it("uses the catalog's canonical plugin id for uninstall", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugin-catalog") {
-          return jsonResponse({ catalog: CATALOG_STATUS });
-        }
-        if (url === "/api/v1/plugin-catalog/search?q=") {
-          return jsonResponse({
-            results: [
-              {
-                ...MEMORY_ENTRY,
-                entryId: "docs",
-                pluginId: "simple-notes",
-                displayName: "Docs",
-                source: "builtin:docs",
-                installed: true,
-              },
-            ],
-          });
-        }
-        if (url === "/api/v1/plugins") {
-          return jsonResponse({
-            enabled: true,
-            plugins: [
-              {
-                ...INSTALLED_MEMORY_PLUGIN,
-                id: "simple-notes",
-                source: "npm:bb-plugin-simple-notes@^0.1.0",
-                catalogEntryId: "simple-notes",
-              },
-            ],
-          });
-        }
-        return jsonResponse({ error: "not found" }, 404);
-      }),
-    );
-
-    const { wrapper } = createQueryClientTestHarness();
-    const onOpenPlugin = vi.fn();
-    render(
-      <BrowsePluginsTab onInstall={() => {}} onOpenPlugin={onOpenPlugin} />,
-      { wrapper },
-    );
+  it("swaps the browse body for examples while composing", async () => {
+    renderBrowse({ entries: [MEMORY_ENTRY], collections: [] });
 
     expect(
-      await screen.findByRole("button", { name: "Uninstall Docs" }),
+      await screen.findByRole("button", { name: "Open Memory details" }),
     ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Create a plugin" }));
+    expect(await screen.findByText("Start from an example")).toBeTruthy();
+    expect(screen.getByText("Explore plugin capabilities")).toBeTruthy();
+    expect(
+      screen.queryByRole("textbox", { name: "Search plugins" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Open Memory details" }),
+    ).toBeNull();
+  });
 
-    fireEvent.click(screen.getByRole("button", { name: "Open Docs details" }));
-    expect(onOpenPlugin).toHaveBeenCalledWith("simple-notes");
+  it("routes every create affordance into the inline composer", async () => {
+    renderBrowse({ entries: [MEMORY_ENTRY], collections: [] });
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Create a plugin" }),
+    );
+    expect((await screen.findByTestId("inline-composer")).textContent).toBe(
+      "Create a new bb plugin that ",
+    );
+    fireEvent.click(
+      screen.getByText(
+        "Ship a board your agents move cards across while they work.",
+      ),
+    );
+    expect(
+      (await screen.findByTestId("inline-composer")).textContent,
+    ).toContain("kanban board panel");
+    fireEvent.click(screen.getByText("CLI command"));
+    expect(
+      (await screen.findByTestId("inline-composer")).textContent,
+    ).toContain("deploys the current branch to staging");
+  });
+
+  it("shows compact install data and reports the card trigger", async () => {
+    const onInstall = vi.fn();
+    const onOpenPlugin = vi.fn();
+    renderBrowse(
+      { entries: [MEMORY_ENTRY], collections: [] },
+      "/plugins?sort=most-installed",
+      onInstall,
+      onOpenPlugin,
+    );
+
+    const install = await screen.findByRole("button", {
+      name: "Install Memory — 4,210 installs",
+    });
+    expect(install.textContent).toContain("4.2K");
+    fireEvent.click(install);
+    expect(onInstall).toHaveBeenCalledWith({
+      entryId: "memory",
+      pluginId: "memory",
+      marketplace: "bb-official",
+      publisherLabel: "BB Official",
+      displayName: "Memory",
+      icon: "Brain",
+      iconUrl: null,
+      iconTinted: false,
+      source: "builtin:memory",
+    });
+    const open = screen.getByRole("button", {
+      name: "Open Memory details",
+    });
+    fireEvent.click(open);
+    expect(onOpenPlugin).toHaveBeenCalledWith("memory", open);
   });
 });

@@ -8,10 +8,9 @@ import type { AddressInfo, Socket } from "node:net";
 import type { Duplex } from "node:stream";
 
 const LOOPBACK_HOST = "127.0.0.1";
-const MACHINE_HEADER = "x-bb-connect-machine";
 
-export interface StartMachineAuthProxyOptions {
-  machineCredential: string;
+interface StartMachineAuthProxyOptions {
+  serverHeaders: Record<string, string>;
   serverUrl: string;
   port?: number;
 }
@@ -21,66 +20,138 @@ export interface MachineAuthProxy {
   close(): Promise<void>;
 }
 
+const BROWSER_REQUEST_HEADERS = ["origin", "sec-fetch-site"] as const;
+
+const REJECTED_SOCKET_MESSAGES = {
+  400: "Bad Request",
+  403: "Forbidden",
+  405: "Method Not Allowed",
+} as const;
+
+type RejectedSocketStatus = keyof typeof REJECTED_SOCKET_MESSAGES;
+
+function isBrowserRequest(headers: IncomingHttpHeaders): boolean {
+  return BROWSER_REQUEST_HEADERS.some((name) => headers[name] !== undefined);
+}
+
+const LOOPBACK_AUTHORITY_HOSTNAMES = new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+]);
+
+function parseHostAuthority(
+  host: string,
+): { hostname: string; port: string } | null {
+  try {
+    const url = new URL(`http://${host}`);
+    return url.username.length === 0 &&
+      url.password.length === 0 &&
+      url.pathname === "/" &&
+      url.search.length === 0 &&
+      url.hash.length === 0
+      ? { hostname: url.hostname, port: url.port }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isProxyLoopbackAuthority(
+  host: string | undefined,
+  boundPort: number,
+): boolean {
+  if (host === undefined) {
+    return false;
+  }
+  const parsed = parseHostAuthority(host);
+  if (parsed === null) {
+    return false;
+  }
+  const hostPort = parsed.port.length > 0 ? Number(parsed.port) : 80;
+  return (
+    hostPort === boundPort && LOOPBACK_AUTHORITY_HOSTNAMES.has(parsed.hostname)
+  );
+}
+
 function isOriginFormTarget(target: string | undefined): target is string {
   return (
     target !== undefined && target.startsWith("/") && !target.startsWith("//")
   );
 }
 
-function writeRejectedSocket(socket: Duplex, status: 400 | 405): void {
-  const message = status === 405 ? "Method Not Allowed" : "Bad Request";
+function writeRejectedSocket(
+  socket: Duplex,
+  status: RejectedSocketStatus,
+): void {
   socket.end(
-    `HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    `HTTP/1.1 ${status} ${REJECTED_SOCKET_MESSAGES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
   );
 }
 
-function upstreamHeaders(
-  headers: IncomingHttpHeaders,
+function rejectedProxyStatus(
+  request: IncomingMessage,
+  boundPort: number | null,
+): Extract<RejectedSocketStatus, 400 | 403> | null {
+  if (
+    boundPort === null ||
+    isBrowserRequest(request.headers) ||
+    !isProxyLoopbackAuthority(request.headers.host, boundPort)
+  ) {
+    return 403;
+  }
+  if (!isOriginFormTarget(request.url)) {
+    return 400;
+  }
+  return null;
+}
+
+function openUpstreamRequest(
+  request: IncomingMessage,
   target: URL,
-  machineCredential: string,
-): IncomingHttpHeaders {
-  return {
-    ...headers,
-    host: target.host,
-    [MACHINE_HEADER]: machineCredential,
-  };
+  serverHeaders: Record<string, string>,
+): http.ClientRequest {
+  const requestFn = target.protocol === "https:" ? https.request : http.request;
+  return requestFn({
+    protocol: target.protocol,
+    hostname: target.hostname,
+    port: target.port,
+    method: request.method,
+    path: request.url,
+    headers: {
+      ...request.headers,
+      host: target.host,
+      ...serverHeaders,
+    },
+  });
 }
 
 function proxyRequest(args: {
-  machineCredential: string;
+  boundPort: number | null;
+  serverHeaders: Record<string, string>;
   request: IncomingMessage;
   response: ServerResponse;
   target: URL;
 }): void {
-  if (!isOriginFormTarget(args.request.url)) {
-    args.response.writeHead(400).end();
+  const rejectedStatus = rejectedProxyStatus(args.request, args.boundPort);
+  if (rejectedStatus !== null) {
+    args.response.writeHead(rejectedStatus).end();
     return;
   }
 
-  const requestFn =
-    args.target.protocol === "https:" ? https.request : http.request;
-  const upstream = requestFn(
-    {
-      protocol: args.target.protocol,
-      hostname: args.target.hostname,
-      port: args.target.port,
-      method: args.request.method,
-      path: args.request.url,
-      headers: upstreamHeaders(
-        args.request.headers,
-        args.target,
-        args.machineCredential,
-      ),
-    },
-    (upstreamResponse) => {
-      args.response.writeHead(
-        upstreamResponse.statusCode ?? 502,
-        upstreamResponse.statusMessage,
-        upstreamResponse.headers,
-      );
-      upstreamResponse.pipe(args.response);
-    },
+  const upstream = openUpstreamRequest(
+    args.request,
+    args.target,
+    args.serverHeaders,
   );
+  upstream.once("response", (upstreamResponse) => {
+    args.response.writeHead(
+      upstreamResponse.statusCode ?? 502,
+      upstreamResponse.statusMessage,
+      upstreamResponse.headers,
+    );
+    upstreamResponse.pipe(args.response);
+  });
   upstream.on("error", () => {
     if (!args.response.headersSent) {
       args.response.writeHead(502);
@@ -91,32 +162,32 @@ function proxyRequest(args: {
 }
 
 function proxyUpgrade(args: {
+  boundPort: number | null;
   clientSocket: Duplex;
   head: Buffer;
-  machineCredential: string;
+  serverHeaders: Record<string, string>;
   request: IncomingMessage;
   target: URL;
 }): void {
-  if (!isOriginFormTarget(args.request.url)) {
-    writeRejectedSocket(args.clientSocket, 400);
+  const rejectedStatus = rejectedProxyStatus(args.request, args.boundPort);
+  if (rejectedStatus !== null) {
+    writeRejectedSocket(args.clientSocket, rejectedStatus);
     return;
   }
 
-  const requestFn =
-    args.target.protocol === "https:" ? https.request : http.request;
-  const upstreamRequest = requestFn({
-    protocol: args.target.protocol,
-    hostname: args.target.hostname,
-    port: args.target.port,
-    method: args.request.method,
-    path: args.request.url,
-    headers: upstreamHeaders(
-      args.request.headers,
-      args.target,
-      args.machineCredential,
-    ),
-  });
+  const upstreamRequest = openUpstreamRequest(
+    args.request,
+    args.target,
+    args.serverHeaders,
+  );
   upstreamRequest.on("upgrade", (response, upstreamSocket, upstreamHead) => {
+    upstreamSocket.on("error", () => upstreamSocket.destroy());
+    upstreamSocket.on("close", () => args.clientSocket.destroy());
+    args.clientSocket.on("close", () => upstreamSocket.destroy());
+    if (args.clientSocket.destroyed) {
+      upstreamSocket.destroy();
+      return;
+    }
     const statusLine = `HTTP/${response.httpVersion} ${response.statusCode ?? 101} ${response.statusMessage ?? "Switching Protocols"}\r\n`;
     const headerLines = response.rawHeaders
       .reduce<string[]>((lines, value, index) => {
@@ -134,6 +205,8 @@ function proxyUpgrade(args: {
     writeRejectedSocket(args.clientSocket, 400),
   );
   upstreamRequest.on("error", () => args.clientSocket.destroy());
+  args.clientSocket.on("error", () => args.clientSocket.destroy());
+  args.clientSocket.on("close", () => upstreamRequest.destroy());
   upstreamRequest.end();
 }
 
@@ -147,9 +220,11 @@ export async function startMachineAuthProxy(
     );
   }
   const sockets = new Set<Socket>();
+  let boundPort: number | null = null;
   const server = http.createServer((request, response) =>
     proxyRequest({
-      machineCredential: options.machineCredential,
+      boundPort,
+      serverHeaders: options.serverHeaders,
       request,
       response,
       target,
@@ -158,9 +233,10 @@ export async function startMachineAuthProxy(
   server.on("connect", (_request, socket) => writeRejectedSocket(socket, 405));
   server.on("upgrade", (request, socket, head) =>
     proxyUpgrade({
+      boundPort,
       clientSocket: socket,
       head,
-      machineCredential: options.machineCredential,
+      serverHeaders: options.serverHeaders,
       request,
       target,
     }),
@@ -181,13 +257,11 @@ export async function startMachineAuthProxy(
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    // Accepted trade-off: any same-user local process can use this proxy while
-    // the daemon runs. It is restricted to one server origin and exposes no
-    // durable credential that can be exfiltrated from an agent environment.
     server.listen(options.port ?? 0, LOOPBACK_HOST);
   });
 
   const address = server.address() as AddressInfo;
+  boundPort = address.port;
   return {
     serverUrl: `http://${LOOPBACK_HOST}:${address.port}`,
     async close(): Promise<void> {

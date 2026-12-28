@@ -10,62 +10,36 @@ import type {
   HostProviderCommand,
   SkillRootKind,
 } from "@bb/host-daemon-contract";
+import { isPathWithinDirectory } from "@bb/process-utils";
 
-const SKILL_FILE_NAME = "SKILL.md";
+export const SKILL_FILE_NAME = "SKILL.md";
 const MARKDOWN_FILE_EXTENSION = ".md";
 const FRONTMATTER_DELIMITER = "---";
 
-// Bounded-scan caps mirror `walkSkillTree` in injected-skills.ts so a pathological
-// command/skill tree cannot stall discovery or exhaust memory.
 const MAX_SCAN_DEPTH = 24;
-const MAX_SCAN_FILE_COUNT = 1_000;
-
-/**
- * Scan shape for a root:
- * - `skill`: one level of `<root>/<dir>/SKILL.md`; the command name is the
- *   parent directory name. User-origin skill entries/files may be symlinks
- *   because personal provider skill installs commonly use them; project-origin
- *   skill entry/file symlinks are skipped.
- * - `skill-directory`: a single `<root>/SKILL.md` skill directory; the command
- *   name is the root directory name.
- * - `skill-file`: a single `SKILL.md`; the command name comes from frontmatter
- *   `name`, with `fallbackName` when absent. This covers plugin-root skills.
- * - `command`: recursive `<root>/**​/*.md`; the command name is the path under
- *   the root with `/` replaced by `:` and the `.md` extension dropped
- *   (namespacing, e.g. `frontend/component.md` -> `frontend:component`).
- * - `command-file`: a single command markdown file; the command name is the
- *   file name without `.md`.
- */
-export type CommandScanShape =
-  | "skill"
-  | "skill-directory"
-  | "skill-file"
-  | "command"
-  | "command-file";
+const MAX_SCAN_ENTRY_COUNT = 1_000;
 
 interface CommandScanRootBase {
-  /** Prefix prepended to the derived invocation name, e.g. `plugin-name:`. */
   namePrefix: string;
+  skipIfManifest?: string;
   source: HostCommandSource;
   origin: HostCommandOrigin;
+  skillIdentitySeed?: string;
 }
 
-export interface CommandScanDirectoryRoot extends CommandScanRootBase {
-  /** Absolute directory to scan. Missing dir -> no records (no throw). */
+interface CommandScanDirectoryRoot extends CommandScanRootBase {
+  boundaryPath?: string;
   rootPath: string;
-  shape: "skill" | "skill-directory" | "command";
+  shape: "skill" | "skill-recursive" | "skill-directory" | "command";
 }
 
-export interface CommandScanFileRoot extends CommandScanRootBase {
-  /** Absolute file to scan. Missing file -> no record (no throw). */
+interface CommandScanFileRoot extends CommandScanRootBase {
   filePath: string;
   shape: "command-file";
 }
 
-export interface CommandScanSkillFileRoot extends CommandScanRootBase {
-  /** Fallback command name used when the file has no frontmatter `name`. */
+interface CommandScanSkillFileRoot extends CommandScanRootBase {
   fallbackName: string;
-  /** Absolute SKILL.md file to scan. Missing file -> no record (no throw). */
   filePath: string;
   shape: "skill-file";
   source: "skill";
@@ -76,12 +50,17 @@ export type CommandScanRoot =
   | CommandScanFileRoot
   | CommandScanSkillFileRoot;
 
-export interface DiscoverProviderCommandsArgs {
+interface DiscoverProviderCommandsArgs {
   roots: readonly CommandScanRoot[];
 }
 
 interface ScanRootArgs {
+  budget: ScanBudget;
   root: CommandScanRoot;
+}
+
+interface ScanBudget {
+  remainingEntries: number;
 }
 
 interface SkillDirectoryCheckArgs {
@@ -90,11 +69,12 @@ interface SkillDirectoryCheckArgs {
   root: CommandScanDirectoryRoot;
 }
 
-interface WalkCommandTreeArgs {
+interface WalkMarkdownTreeArgs {
+  budget: ScanBudget;
   currentPath: string;
   depth: number;
-  rootPath: string;
   matchedFiles: string[];
+  matches: (entry: Dirent) => boolean;
 }
 
 interface ParsedFrontmatter {
@@ -103,27 +83,39 @@ interface ParsedFrontmatter {
   argumentHint: string | null;
 }
 
+interface SkillFileMatch {
+  filePath: string;
+  frontmatter: ParsedFrontmatter;
+  linked: boolean;
+  name: string;
+}
+
 function sortDirentsByName(left: Dirent, right: Dirent): number {
   return left.name.localeCompare(right.name);
 }
 
-async function readDirEntries(dirPath: string): Promise<Dirent[] | null> {
+async function readDirEntries(
+  dirPath: string,
+  budget?: ScanBudget,
+): Promise<Dirent[] | null> {
   try {
-    const entries = await fs.readdir(dirPath, { withFileTypes: true });
+    const directory = await fs.opendir(dirPath);
+    const entries: Dirent[] = [];
+    for await (const entry of directory) {
+      if (budget?.remainingEntries === 0) {
+        break;
+      }
+      if (budget !== undefined) {
+        budget.remainingEntries -= 1;
+      }
+      entries.push(entry);
+    }
     return entries.sort(sortDirentsByName);
   } catch {
-    // Any directory that can't be enumerated — missing (ENOENT), not a
-    // directory (ENOTDIR), or unreadable (EACCES/EPERM) — contributes no
-    // records. Discovery degrades per-root rather than failing the whole
-    // command list, so one locked-down dir never blanks the typeahead.
     return null;
   }
 }
 
-// Conservative, intentional gate: only the canonical `---\n` / `---\r\n` opener
-// is treated as frontmatter before handing off to gray-matter. Anything else
-// (incl. BOM-prefixed or `---<tab>` openers) yields a name-only record rather
-// than risking gray-matter's looser, historically-quirky delimiter detection.
 function hasSupportedFrontmatterDelimiter(content: string): boolean {
   const trimmed = content.trimStart();
   return (
@@ -144,11 +136,6 @@ function readFrontmatterString(
   return trimmed.length > 0 ? trimmed : null;
 }
 
-/**
- * Parse a file's YAML frontmatter for `description` and `argument-hint`.
- * Malformed/absent frontmatter yields a name-only record (both fields null) —
- * discovery never throws on a single bad file.
- */
 async function parseFrontmatter(filePath: string): Promise<ParsedFrontmatter> {
   let content: string;
   try {
@@ -196,23 +183,29 @@ async function isSkillDirectory(
   }
 }
 
-async function isSkillFile(
+async function statSkillFile(
   filePath: string,
   root: CommandScanRoot,
-): Promise<boolean> {
+): Promise<{ linked: boolean } | null> {
   try {
     const stat = await fs.lstat(filePath);
     if (stat.isFile()) {
-      return true;
+      return { linked: false };
     }
     if (!stat.isSymbolicLink() || !canFollowSkillSymlink(root)) {
-      return false;
+      return null;
     }
     const targetStat = await fs.stat(filePath);
-    return targetStat.isFile();
+    return targetStat.isFile() ? { linked: true } : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function isSymbolicLinkPath(filePath: string): Promise<boolean> {
+  return (
+    (await fs.lstat(filePath).catch(() => null))?.isSymbolicLink() ?? false
+  );
 }
 
 async function buildRecord(
@@ -238,10 +231,16 @@ function buildRecordFromFrontmatter(
   };
 }
 
-async function hasPluginManifest(skillDirPath: string): Promise<boolean> {
+async function hasManifestMarker(
+  root: CommandScanRootBase,
+  skillDirPath: string,
+): Promise<boolean> {
+  if (root.skipIfManifest === undefined) {
+    return false;
+  }
   try {
     const manifestStat = await fs.lstat(
-      path.join(skillDirPath, ".claude-plugin", "plugin.json"),
+      path.join(skillDirPath, root.skipIfManifest),
     );
     return manifestStat.isFile();
   } catch {
@@ -249,127 +248,167 @@ async function hasPluginManifest(skillDirPath: string): Promise<boolean> {
   }
 }
 
-/**
- * One-level skill scan: each `<root>/<dir>/SKILL.md` becomes a record named for
- * its parent directory. Project-origin entry/file symlinks are skipped.
- * User-origin skill symlinks are followed so personal provider skill installs
- * show in typeahead.
- */
-async function scanSkillRoot(
-  args: ScanRootArgs,
-): Promise<HostProviderCommand[]> {
-  if (args.root.shape !== "skill") {
-    throw new Error("scanSkillRoot requires a skill root");
-  }
-  const entries = await readDirEntries(args.root.rootPath);
+async function scanSkillRootFiles(
+  root: CommandScanDirectoryRoot,
+): Promise<SkillFileMatch[]> {
+  const entries = await readDirEntries(root.rootPath);
   if (entries === null) {
     return [];
   }
-
-  const records: HostProviderCommand[] = [];
+  const rootLinked = await isSymbolicLinkPath(root.rootPath);
+  const matches: SkillFileMatch[] = [];
   for (const entry of entries) {
-    const skillDirPath = path.join(args.root.rootPath, entry.name);
-    if (
-      !(await isSkillDirectory({
-        entry,
-        entryPath: skillDirPath,
-        root: args.root,
-      }))
-    ) {
+    const skillDirPath = path.join(root.rootPath, entry.name);
+    if (!(await isSkillDirectory({ entry, entryPath: skillDirPath, root }))) {
       continue;
     }
-    if (await hasPluginManifest(skillDirPath)) {
+    if (await hasManifestMarker(root, skillDirPath)) {
       continue;
     }
     const skillFilePath = path.join(skillDirPath, SKILL_FILE_NAME);
-    if (!(await isSkillFile(skillFilePath, args.root))) {
+    const skillFile = await statSkillFile(skillFilePath, root);
+    if (skillFile === null) {
       continue;
     }
-    records.push(await buildRecord(args.root, skillFilePath, entry.name));
+    matches.push({
+      filePath: skillFilePath,
+      frontmatter: await parseFrontmatter(skillFilePath),
+      linked: rootLinked || entry.isSymbolicLink() || skillFile.linked,
+      name: entry.name,
+    });
   }
-  return records;
+  return matches;
 }
 
-async function scanSingleSkillDirectoryRoot(
-  args: ScanRootArgs,
-): Promise<HostProviderCommand[]> {
-  if (args.root.shape !== "skill-directory") {
-    throw new Error(
-      "scanSingleSkillDirectoryRoot requires a skill-directory root",
-    );
-  }
-  const skillFilePath = path.join(args.root.rootPath, SKILL_FILE_NAME);
-  if (!(await isSkillFile(skillFilePath, args.root))) {
-    return [];
-  }
-  return [
-    await buildRecord(
-      args.root,
-      skillFilePath,
-      path.basename(args.root.rootPath),
-    ),
-  ];
-}
-
-async function scanSkillFileRoot(
-  args: ScanRootArgs,
-): Promise<HostProviderCommand[]> {
-  if (args.root.shape !== "skill-file") {
-    throw new Error("scanSkillFileRoot requires a skill-file root");
-  }
-  if (!(await isSkillFile(args.root.filePath, args.root))) {
-    return [];
-  }
-  const frontmatter = await parseFrontmatter(args.root.filePath);
-  return [
-    buildRecordFromFrontmatter(
-      args.root,
-      frontmatter.name ?? args.root.fallbackName,
-      frontmatter,
-    ),
-  ];
-}
-
-/**
- * Bounded recursive walk collecting `*.md` paths. Symlinks are not followed;
- * the depth and file-count caps mirror `walkSkillTree`. Hitting a cap stops the
- * walk early rather than throwing — discovery degrades to a partial list.
- *
- * This is a deliberate separate walker, not an extraction of `walkSkillTree`:
- * that walker throws on caps/symlinks (skill staging must be exact and safe)
- * and collects file bytes, whereas discovery degrades gracefully and collects
- * only `*.md` paths. Forcing a shared walker across throw-vs-degrade semantics
- * would be the wrong abstraction; revisit if a third caller appears.
- */
-async function walkCommandTree(args: WalkCommandTreeArgs): Promise<void> {
-  if (args.depth > MAX_SCAN_DEPTH) {
+async function walkMarkdownTree(args: WalkMarkdownTreeArgs): Promise<void> {
+  if (args.depth > MAX_SCAN_DEPTH || args.budget.remainingEntries === 0) {
     return;
   }
-  const entries = await readDirEntries(args.currentPath);
+  const entries = await readDirEntries(args.currentPath, args.budget);
   if (entries === null) {
     return;
   }
 
   for (const entry of entries) {
-    if (args.matchedFiles.length >= MAX_SCAN_FILE_COUNT) {
-      return;
-    }
     if (entry.isSymbolicLink()) {
       continue;
     }
     const entryPath = path.join(args.currentPath, entry.name);
     if (entry.isDirectory()) {
-      await walkCommandTree({
+      await walkMarkdownTree({
+        budget: args.budget,
         currentPath: entryPath,
         depth: args.depth + 1,
-        rootPath: args.rootPath,
         matchedFiles: args.matchedFiles,
+        matches: args.matches,
       });
       continue;
     }
-    if (entry.isFile() && entry.name.endsWith(MARKDOWN_FILE_EXTENSION)) {
+    if (entry.isFile() && args.matches(entry)) {
       args.matchedFiles.push(entryPath);
     }
+  }
+}
+
+async function resolveRecursiveRootPath(
+  root: CommandScanDirectoryRoot,
+): Promise<string | null> {
+  const resolvedRoot = await fs.realpath(root.rootPath).catch(() => null);
+  if (resolvedRoot === null) {
+    return null;
+  }
+  if (root.origin !== "project" || root.boundaryPath === undefined) {
+    return resolvedRoot;
+  }
+  const resolvedBoundary = await fs
+    .realpath(root.boundaryPath)
+    .catch(() => null);
+  return resolvedBoundary !== null &&
+    isPathWithinDirectory(resolvedBoundary, resolvedRoot)
+    ? resolvedRoot
+    : null;
+}
+
+async function scanRecursiveSkillRootFiles(
+  root: CommandScanDirectoryRoot,
+  budget: ScanBudget,
+): Promise<SkillFileMatch[]> {
+  const rootPath = await resolveRecursiveRootPath(root);
+  if (rootPath === null) {
+    return [];
+  }
+  const matchedFiles: string[] = [];
+  await walkMarkdownTree({
+    budget,
+    currentPath: rootPath,
+    depth: 0,
+    matchedFiles,
+    matches: (entry) => entry.name === SKILL_FILE_NAME,
+  });
+  const linked = await isSymbolicLinkPath(root.rootPath);
+  return Promise.all(
+    matchedFiles.map(async (physicalFilePath) => ({
+      filePath: path.join(
+        root.rootPath,
+        path.relative(rootPath, physicalFilePath),
+      ),
+      frontmatter: await parseFrontmatter(physicalFilePath),
+      linked,
+      name: path.basename(path.dirname(physicalFilePath)),
+    })),
+  );
+}
+
+async function scanSingleSkillDirectoryFiles(
+  root: CommandScanDirectoryRoot,
+): Promise<SkillFileMatch[]> {
+  const skillFilePath = path.join(root.rootPath, SKILL_FILE_NAME);
+  const skillFile = await statSkillFile(skillFilePath, root);
+  if (skillFile === null) {
+    return [];
+  }
+  return [
+    {
+      filePath: skillFilePath,
+      frontmatter: await parseFrontmatter(skillFilePath),
+      linked: (await isSymbolicLinkPath(root.rootPath)) || skillFile.linked,
+      name: path.basename(root.rootPath),
+    },
+  ];
+}
+
+async function scanSkillFileRootFiles(
+  root: CommandScanSkillFileRoot,
+): Promise<SkillFileMatch[]> {
+  const skillFile = await statSkillFile(root.filePath, root);
+  if (skillFile === null) {
+    return [];
+  }
+  const frontmatter = await parseFrontmatter(root.filePath);
+  return [
+    {
+      filePath: root.filePath,
+      frontmatter,
+      linked: skillFile.linked,
+      name: frontmatter.name ?? root.fallbackName,
+    },
+  ];
+}
+
+async function scanSkillFiles(args: ScanRootArgs): Promise<SkillFileMatch[]> {
+  const { root } = args;
+  switch (root.shape) {
+    case "skill":
+      return scanSkillRootFiles(root);
+    case "skill-recursive":
+      return scanRecursiveSkillRootFiles(root, args.budget);
+    case "skill-directory":
+      return scanSingleSkillDirectoryFiles(root);
+    case "skill-file":
+      return scanSkillFileRootFiles(root);
+    case "command":
+    case "command-file":
+      return [];
   }
 }
 
@@ -389,11 +428,12 @@ async function scanCommandRoot(
     throw new Error("scanCommandRoot requires a command root");
   }
   const matchedFiles: string[] = [];
-  await walkCommandTree({
+  await walkMarkdownTree({
+    budget: args.budget,
     currentPath: args.root.rootPath,
     depth: 0,
-    rootPath: args.root.rootPath,
     matchedFiles,
+    matches: (entry) => entry.name.endsWith(MARKDOWN_FILE_EXTENSION),
   });
 
   const records: HostProviderCommand[] = [];
@@ -425,11 +465,12 @@ async function scanCommandFileRoot(
 async function scanRoot(args: ScanRootArgs): Promise<HostProviderCommand[]> {
   switch (args.root.shape) {
     case "skill":
-      return scanSkillRoot(args);
+    case "skill-recursive":
     case "skill-directory":
-      return scanSingleSkillDirectoryRoot(args);
     case "skill-file":
-      return scanSkillFileRoot(args);
+      return (await scanSkillFiles(args)).map((match) =>
+        buildRecordFromFrontmatter(args.root, match.name, match.frontmatter),
+      );
     case "command":
       return scanCommandRoot(args);
     case "command-file":
@@ -437,177 +478,68 @@ async function scanRoot(args: ScanRootArgs): Promise<HostProviderCommand[]> {
   }
 }
 
-/**
- * Scan each root and concatenate the raw discovered records in root order. No
- * filtering, sorting, limiting, or de-duplication is applied here — that is
- * server policy. Missing dirs contribute nothing; a malformed file contributes
- * a name-only record.
- */
 export async function discoverProviderCommands(
   args: DiscoverProviderCommandsArgs,
 ): Promise<HostProviderCommand[]> {
   const records: HostProviderCommand[] = [];
+  const budget = { remainingEntries: MAX_SCAN_ENTRY_COUNT };
   for (const root of args.roots) {
-    records.push(...(await scanRoot({ root })));
+    records.push(...(await scanRoot({ budget, root })));
   }
   return records;
 }
 
-/**
- * A scan root tagged with the originating-root identity the skills page needs.
- * The typeahead path (`discoverProviderCommands`) ignores `rootKind`; only
- * `discoverSkills` consumes it, so the shared scan helpers stay untouched.
- */
 export type SkillScanRoot = CommandScanRoot & {
-  /** Logical root identity used to keep IDs stable when host paths move. */
   identitySeed: string;
   rootKind: SkillRootKind;
 };
 
-export interface DiscoverSkillsArgs {
+interface DiscoverSkillsArgs {
   roots: readonly SkillScanRoot[];
 }
 
 function buildSkillRecord(
   root: SkillScanRoot,
-  filePath: string,
-  name: string,
-  frontmatter: ParsedFrontmatter,
-  linked: boolean,
+  match: SkillFileMatch,
 ): DiscoveredSkill {
   const rootPath =
     "rootPath" in root ? root.rootPath : path.dirname(root.filePath);
   const logicalPath = path
-    .relative(rootPath, filePath)
+    .relative(rootPath, match.filePath)
     .split(path.sep)
     .join("/");
   return {
     id: `skill_${createHash("sha256")
       .update(`${root.identitySeed}\0${logicalPath}`)
       .digest("hex")}`,
-    name: `${root.namePrefix}${name}`,
-    description: frontmatter.description,
-    filePath,
+    name: `${root.namePrefix}${match.name}`,
+    description: match.frontmatter.description,
+    filePath: match.filePath,
     rootKind: root.rootKind,
-    linked,
+    linked: match.linked,
   };
 }
 
-async function isSymbolicLinkPath(filePath: string): Promise<boolean> {
-  return (
-    (await fs.lstat(filePath).catch(() => null))?.isSymbolicLink() ?? false
-  );
-}
-
-async function scanSkillRootForSkills(
-  root: SkillScanRoot,
-): Promise<DiscoveredSkill[]> {
-  if (root.shape !== "skill") {
-    throw new Error("scanSkillRootForSkills requires a skill root");
-  }
-  const entries = await readDirEntries(root.rootPath);
-  if (entries === null) {
-    return [];
-  }
-  const records: DiscoveredSkill[] = [];
-  for (const entry of entries) {
-    const skillDirPath = path.join(root.rootPath, entry.name);
-    if (!(await isSkillDirectory({ entry, entryPath: skillDirPath, root }))) {
-      continue;
-    }
-    if (await hasPluginManifest(skillDirPath)) {
-      continue;
-    }
-    const skillFilePath = path.join(skillDirPath, SKILL_FILE_NAME);
-    if (!(await isSkillFile(skillFilePath, root))) {
-      continue;
-    }
-    const frontmatter = await parseFrontmatter(skillFilePath);
-    records.push(
-      buildSkillRecord(
-        root,
-        skillFilePath,
-        entry.name,
-        frontmatter,
-        entry.isSymbolicLink() || (await isSymbolicLinkPath(skillFilePath)),
-      ),
-    );
-  }
-  return records;
-}
-
-async function scanSingleSkillDirectoryForSkills(
-  root: SkillScanRoot,
-): Promise<DiscoveredSkill[]> {
-  if (root.shape !== "skill-directory") {
-    throw new Error(
-      "scanSingleSkillDirectoryForSkills requires a skill-directory root",
-    );
-  }
-  const skillFilePath = path.join(root.rootPath, SKILL_FILE_NAME);
-  if (!(await isSkillFile(skillFilePath, root))) {
-    return [];
-  }
-  const frontmatter = await parseFrontmatter(skillFilePath);
-  return [
-    buildSkillRecord(
-      root,
-      skillFilePath,
-      path.basename(root.rootPath),
-      frontmatter,
-      (await isSymbolicLinkPath(root.rootPath)) ||
-        (await isSymbolicLinkPath(skillFilePath)),
-    ),
-  ];
-}
-
-async function scanSkillFileForSkills(
-  root: SkillScanRoot,
-): Promise<DiscoveredSkill[]> {
-  if (root.shape !== "skill-file") {
-    throw new Error("scanSkillFileForSkills requires a skill-file root");
-  }
-  if (!(await isSkillFile(root.filePath, root))) {
-    return [];
-  }
-  const frontmatter = await parseFrontmatter(root.filePath);
-  return [
-    buildSkillRecord(
-      root,
-      root.filePath,
-      frontmatter.name ?? root.fallbackName,
-      frontmatter,
-      await isSymbolicLinkPath(root.filePath),
-    ),
-  ];
-}
-
-/**
- * Skill-only sibling of {@link discoverProviderCommands}: walks the same SKILL.md
- * structures but emits the absolute `filePath` and originating `rootKind` the
- * management page needs. Legacy `command`-source roots contribute nothing. Like
- * the command walk, this never throws on a bad/locked root — it degrades to a
- * partial list.
- */
 export async function discoverSkills(
   args: DiscoverSkillsArgs,
 ): Promise<DiscoveredSkill[]> {
   const records: DiscoveredSkill[] = [];
+  const budget = { remainingEntries: MAX_SCAN_ENTRY_COUNT };
   for (const root of args.roots) {
-    switch (root.shape) {
-      case "skill":
-        records.push(...(await scanSkillRootForSkills(root)));
-        break;
-      case "skill-directory":
-        records.push(...(await scanSingleSkillDirectoryForSkills(root)));
-        break;
-      case "skill-file":
-        records.push(...(await scanSkillFileForSkills(root)));
-        break;
-      case "command":
-      case "command-file":
-        break;
+    for (const match of await scanSkillFiles({ budget, root })) {
+      records.push(buildSkillRecord(root, match));
     }
   }
-  return records;
+  const uniqueRecords: DiscoveredSkill[] = [];
+  const seenFiles = new Set<string>();
+  for (const record of records) {
+    const canonicalFilePath = await fs
+      .realpath(record.filePath)
+      .catch(() => record.filePath);
+    if (!seenFiles.has(canonicalFilePath)) {
+      seenFiles.add(canonicalFilePath);
+      uniqueRecords.push(record);
+    }
+  }
+  return uniqueRecords;
 }

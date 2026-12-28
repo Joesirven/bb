@@ -7,8 +7,6 @@ describe("NotificationHub.notifyThreadOpen", () => {
     const hub = new NotificationHub();
     const viewing = createMockHubSocket();
     const other = createMockHubSocket();
-    // Subscriptions differ, but the open-file signal broadcasts to every client
-    // so a client not currently viewing the thread can open it on navigation.
     hub.subscribe(viewing, { kind: "thread-detail", threadId: "thr_1" });
     hub.subscribe(other, { kind: "thread-detail", threadId: "thr_2" });
 
@@ -51,7 +49,7 @@ describe("NotificationHub.notifyThreadOpen", () => {
     expect(
       hub.notifyThreadPaneAction(
         { projectId: "proj_1", threadId: "thr_1" },
-        "toggle",
+        "clear-spotlight",
       ),
     ).toBe(2);
     for (const socket of [first, second]) {
@@ -59,7 +57,7 @@ describe("NotificationHub.notifyThreadOpen", () => {
         type: "thread-pane-action",
         projectId: "proj_1",
         threadId: "thr_1",
-        action: "toggle",
+        action: "clear-spotlight",
       });
     }
   });

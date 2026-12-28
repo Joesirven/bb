@@ -1,4 +1,6 @@
+import http from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -7,10 +9,7 @@ import {
   createHostDaemonLocalClient,
   type WorkspaceOpenTarget,
 } from "@bb/host-daemon-contract";
-import {
-  startLocalApiServer,
-  type LocalApiServer,
-} from "./local-api.js";
+import { startLocalApiServer, type LocalApiServer } from "./local-api.js";
 import { resolveHostPlatform } from "./host-platform.js";
 import type { HostDaemonLocalApiConfig } from "./local-api-config.js";
 import { WorkspaceOpenTargetError } from "@bb/local-open-targets";
@@ -25,7 +24,6 @@ describe("local API server", () => {
       bindHost: "localhost",
       healthPath: "/health",
       healthValue: "ok",
-      mode: "full",
       port: 0,
       ...overrides,
     };
@@ -34,6 +32,140 @@ describe("local API server", () => {
   afterEach(async () => {
     await server?.close();
     server = null;
+  });
+
+  it("rejects a foreign browser origin instead of only withholding CORS", async () => {
+    const openInTarget = vi.fn(async () => undefined);
+    server = await startLocalApiServer({
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      devAppPort: 5173,
+      getConnected: () => true,
+      openInTarget,
+    });
+    const baseUrl = `http://localhost:${server.port}`;
+
+    async function postOpenInTarget(
+      headers: Record<string, string>,
+    ): Promise<number> {
+      const response = await fetch(`${baseUrl}/open-in-target`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          context: { kind: "local" },
+          columnNumber: null,
+          lineNumber: null,
+          path: tmpdir(),
+          targetId: "vscode",
+        }),
+      });
+      return response.status;
+    }
+
+    expect(
+      await postOpenInTarget({
+        "content-type": "text/plain",
+        origin: "http://127.0.0.1:3009",
+      }),
+    ).toBe(403);
+    expect(
+      await postOpenInTarget({
+        "content-type": "text/plain",
+        origin: "http://rebind.example",
+      }),
+    ).toBe(403);
+    expect(openInTarget).not.toHaveBeenCalled();
+
+    expect(
+      await postOpenInTarget({
+        "content-type": "application/json",
+        origin: "http://localhost:3334",
+      }),
+    ).toBe(200);
+    expect(await postOpenInTarget({ "content-type": "application/json" })).toBe(
+      200,
+    );
+    expect(openInTarget).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows the exact remote server origin the daemon is enrolled with", async () => {
+    server = await startLocalApiServer({
+      hostId: "host-remote",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "https://remote-bb.example.test/projects/proj_1",
+      serverPort: 0,
+      getConnected: () => true,
+    });
+
+    const response = await fetch(`http://localhost:${server.port}/status`, {
+      headers: { Origin: "https://remote-bb.example.test" },
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("access-control-allow-origin")).toBe(
+      "https://remote-bb.example.test",
+    );
+  });
+
+  it("rejects a DNS-rebound origin that matches its own Host", async () => {
+    const openInTarget = vi.fn(async () => undefined);
+    server = await startLocalApiServer({
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      devAppPort: 5173,
+      getConnected: () => true,
+      openInTarget,
+    });
+    const { port } = server;
+    const { bindHost } = server;
+
+    function post(headers: Record<string, string>): Promise<number> {
+      return new Promise((resolve, reject) => {
+        const request = http.request(
+          {
+            host: bindHost,
+            port,
+            path: "/open-in-target",
+            method: "POST",
+            headers: { ...headers, "content-type": "application/json" },
+          },
+          (response) => {
+            response.resume();
+            resolve(response.statusCode ?? 0);
+          },
+        );
+        request.once("error", reject);
+        request.end(
+          JSON.stringify({
+            context: { kind: "local" },
+            columnNumber: null,
+            lineNumber: null,
+            path: tmpdir(),
+            targetId: "vscode",
+          }),
+        );
+      });
+    }
+
+    expect(
+      await post({
+        origin: `http://rebind.example:${port}`,
+        host: `rebind.example:${port}`,
+      }),
+    ).toBe(403);
+    expect(openInTarget).not.toHaveBeenCalled();
+
+    expect(
+      await post({
+        origin: `http://${bindHost}:${port}`,
+        host: `${bindHost}:${port}`,
+      }),
+    ).toBe(200);
+    expect(openInTarget).toHaveBeenCalledTimes(1);
   });
 
   it("serves host identity and status over localhost", async () => {
@@ -61,6 +193,39 @@ describe("local API server", () => {
     });
     const healthResponse = await client.health.$get();
     expect(await healthResponse.text()).toBe("ok");
+  });
+
+  it("explains how to resolve a local API port collision", async () => {
+    const occupied = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+      occupied.once("error", reject);
+      occupied.listen(0, "127.0.0.1", resolve);
+    });
+    const address = occupied.address();
+    if (address === null || typeof address === "string") {
+      throw new Error("Expected occupied test server to have a TCP address");
+    }
+
+    try {
+      await expect(
+        startLocalApiServer({
+          hostId: "host-1",
+          localApiConfig: createLocalApiConfig({
+            bindHost: "127.0.0.1",
+            port: address.port,
+          }),
+          serverUrl: "http://server.test",
+          serverPort: 3334,
+          getConnected: () => true,
+        }),
+      ).rejects.toThrow(
+        `Host daemon local API port ${address.port} is already in use on 127.0.0.1. Choose another port with --host-daemon-port <port>.`,
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        occupied.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
   });
 
   it("lists workspace open targets and delegates target-aware open requests", async () => {
@@ -190,12 +355,7 @@ describe("local API server", () => {
 
       expect(response.status).toBe(200);
       expect(openInTarget).toHaveBeenCalledWith({
-        context: {
-          kind: "remote-ssh",
-          serverOrigin: "https://remote-bb.example.test",
-          hostId: "host_remote",
-          sshAuthority: "devbox",
-        },
+        context: { kind: "remote-ssh", sshAuthority: "devbox" },
         columnNumber: 4,
         lineNumber: 10,
         path: "/home/me/project/src/file.ts",
@@ -295,31 +455,5 @@ describe("local API server", () => {
       path: "/tmp/workspace",
       targetId: "vscode",
     });
-  });
-
-  it("supports health-only mode", async () => {
-    server = await startLocalApiServer({
-      hostId: "host-1",
-      localApiConfig: createLocalApiConfig({
-        bindHost: "127.0.0.1",
-        healthPath: "/ready",
-        healthValue: "bb-host-daemon",
-        mode: "health-only",
-      }),
-      serverUrl: "http://server.test",
-      serverPort: 3334,
-      devAppPort: 5173,
-      getConnected: () => true,
-    });
-
-    const healthResponse = await fetch(`http://127.0.0.1:${server.port}/ready`);
-    expect(healthResponse.status).toBe(200);
-    expect(await healthResponse.text()).toBe("bb-host-daemon");
-
-    const client = createHostDaemonLocalClient(
-      `http://127.0.0.1:${server.port}`,
-    );
-    const statusResponse = await client.status.$get();
-    expect(statusResponse.status).toBe(404);
   });
 });

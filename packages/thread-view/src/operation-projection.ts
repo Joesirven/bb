@@ -6,6 +6,7 @@ import type {
   EventProjectionOperationMessage,
   EventProjectionPermissionGrantLifecycleMessage,
   EventProjectionUserQuestionLifecycleMessage,
+  EventProjectionPluginFormLifecycleMessage,
 } from "./event-projection-types.js";
 import type { CompactionLifecycleEvent } from "./compaction-lifecycle.js";
 import type { EventMeta } from "./event-decode.js";
@@ -37,7 +38,7 @@ import {
 export interface OperationProjectionState {
   messages: EventProjectionMessage[];
   fileEditsByCallId: Map<string, EventProjectionFileEditMessage[]>;
-  fileEditStdoutBuffersByCallId: Map<string, VisibleTextBuffer>;
+  fileEditStdoutBuffersByScopedCallKey: Map<string, VisibleTextBuffer>;
   openCompactionsByKey: Map<string, EventProjectionOperationMessage>;
   finalizedCompactionKeys: Set<string>;
   provisioningOperationsByKey: Map<string, EventProjectionOperationMessage>;
@@ -48,6 +49,10 @@ export interface OperationProjectionState {
   userQuestionsByInteractionId: Map<
     string,
     EventProjectionUserQuestionLifecycleMessage
+  >;
+  pluginFormsByInteractionId: Map<
+    string,
+    EventProjectionPluginFormLifecycleMessage
   >;
   threadOperationsById: Map<string, EventProjectionOperationMessage>;
 }
@@ -62,15 +67,16 @@ export function createOperationProjectionState(
     provisioningOperationsByKey: new Map(),
     permissionGrantsByInteractionId: new Map(),
     userQuestionsByInteractionId: new Map(),
+    pluginFormsByInteractionId: new Map(),
     threadOperationsById: new Map(),
     fileEditsByCallId: new Map(),
-    fileEditStdoutBuffersByCallId: new Map(),
+    fileEditStdoutBuffersByScopedCallKey: new Map(),
   };
 }
 
 export type CompactionTurnFinalizationStatus = Extract<
   EventProjectionOperationMessage["status"],
-  "error" | "interrupted"
+  "completed" | "error" | "interrupted"
 >;
 
 interface FinalizeOpenCompactionsForTurnArgs {
@@ -82,6 +88,12 @@ interface FinalizeOpenCompactionsForTurnArgs {
   detail: string | undefined;
 }
 
+interface InterruptOpenCompactionsArgs {
+  state: OperationProjectionState;
+  meta: EventMeta;
+  threadId: string;
+}
+
 type LifecycleStatus = Extract<
   EventProjectionOperationMessage["status"],
   "pending" | "completed" | "error" | "interrupted"
@@ -90,7 +102,8 @@ type LifecycleStatus = Extract<
 type LifecycleEventProjectionMessage =
   | EventProjectionOperationMessage
   | EventProjectionPermissionGrantLifecycleMessage
-  | EventProjectionUserQuestionLifecycleMessage;
+  | EventProjectionUserQuestionLifecycleMessage
+  | EventProjectionPluginFormLifecycleMessage;
 type EventProjectionMessageScopeFields = ReturnType<
   | typeof eventProjectionMessageThreadScopeFields
   | typeof eventProjectionMessageTurnScopeFields
@@ -289,6 +302,35 @@ export function upsertUserQuestionLifecycleMessage(
   });
 }
 
+export function upsertPluginFormLifecycleMessage(
+  state: OperationProjectionState,
+  incoming: EventProjectionPluginFormLifecycleMessage,
+): void {
+  upsertKeyedLifecycleMessage({
+    index: state.pluginFormsByInteractionId,
+    incoming,
+    key: incoming.interactionId,
+    mergeExisting: mergePluginFormLifecycleMessage,
+    state,
+  });
+}
+
+function mergePluginFormLifecycleMessage(
+  existing: EventProjectionPluginFormLifecycleMessage,
+  incoming: EventProjectionPluginFormLifecycleMessage,
+): void {
+  const wasTerminal = isTerminalLifecycleStatus(existing.status);
+  existing.status = mergeLifecycleStatus(existing.status, incoming.status);
+  if (wasTerminal) {
+    return;
+  }
+  existing.lifecycle = incoming.lifecycle;
+  existing.title = incoming.title;
+  existing.statusReason = incoming.statusReason;
+  existing.presentation = incoming.presentation;
+  existing.payload = incoming.payload;
+}
+
 function mergeUserQuestionLifecycleMessage(
   existing: EventProjectionUserQuestionLifecycleMessage,
   incoming: EventProjectionUserQuestionLifecycleMessage,
@@ -364,13 +406,24 @@ function isTerminalFileEditStatus(
 export function flushPendingFileEditOutput(
   state: OperationProjectionState,
 ): void {
+  const flushedBufferByScopedCallKey = new Map<
+    string,
+    VisibleTextBuffer | null
+  >();
   for (const [callId, fileEdits] of state.fileEditsByCallId.entries()) {
-    const buffer = state.fileEditStdoutBuffersByCallId.get(callId);
-    if (!buffer || !flushVisibleTextBuffer(buffer)) {
-      continue;
-    }
     for (const fileEdit of fileEdits) {
-      fileEdit.stdout = getVisibleTextBufferText(buffer);
+      const scopedCallKey = scopedFileEditCallKey(callId, fileEdit);
+      let flushedBuffer = flushedBufferByScopedCallKey.get(scopedCallKey);
+      if (flushedBuffer === undefined) {
+        const buffer =
+          state.fileEditStdoutBuffersByScopedCallKey.get(scopedCallKey);
+        flushedBuffer =
+          buffer && flushVisibleTextBuffer(buffer) ? buffer : null;
+        flushedBufferByScopedCallKey.set(scopedCallKey, flushedBuffer);
+      }
+      if (flushedBuffer !== null) {
+        fileEdit.stdout = getVisibleTextBufferText(flushedBuffer);
+      }
     }
   }
 }
@@ -407,6 +460,9 @@ function createFileEditMessage({
     ...scopeFields,
     ...(partial.parentToolCallId
       ? { parentToolCallId: partial.parentToolCallId }
+      : {}),
+    ...("presentation" in partial && partial.presentation
+      ? { presentation: partial.presentation }
       : {}),
     callId,
     changes: change ? [{ ...change }] : [],
@@ -445,6 +501,41 @@ function fileEditMessageKey(
     return `${callId}:${changeIndex}`;
   }
   return `${callId}:${fileEditChangeIdentity(change)}`;
+}
+
+function fileEditScopeDiscriminator(
+  scopeFields: EventProjectionMessageScopeFields,
+): string {
+  const scope = scopeFields.scope;
+  return scope.kind === "turn" ? scope.turnId : "thread";
+}
+
+function scopedFileEditCallKey(
+  callId: string,
+  scopeFields: EventProjectionMessageScopeFields,
+): string {
+  return `${fileEditScopeDiscriminator(scopeFields)}:${callId}`;
+}
+
+interface ResolveScopedFileEditMessageKeyArgs {
+  baseKey: string;
+  foreignMessageIds: ReadonlySet<string>;
+  scopeFields: EventProjectionMessageScopeFields;
+  threadId: string;
+}
+
+function resolveScopedFileEditMessageKey(
+  args: ResolveScopedFileEditMessageKeyArgs,
+): string {
+  if (
+    args.foreignMessageIds.size === 0 ||
+    !args.foreignMessageIds.has(
+      messageId(args.threadId, "file-edit", args.baseKey),
+    )
+  ) {
+    return args.baseKey;
+  }
+  return `${fileEditScopeDiscriminator(args.scopeFields)}:${args.baseKey}`;
 }
 
 function buildFileEditChangeEntries(
@@ -577,6 +668,9 @@ function updateFileEditMessage(
   if (!existing.parentToolCallId && partial.parentToolCallId) {
     existing.parentToolCallId = partial.parentToolCallId;
   }
+  if ("presentation" in partial && partial.presentation) {
+    existing.presentation = partial.presentation;
+  }
 
   if (change) {
     existing.changes = [mergeFileChange(existing.changes[0], change)];
@@ -615,12 +709,21 @@ export function upsertFileEdit(
     ? eventProjectionMessageTurnScopeFields(turnId)
     : eventProjectionMessageThreadScopeFields();
   const existingRows = state.fileEditsByCallId.get(partial.callId) ?? [];
+  const compatibleRows: EventProjectionFileEditMessage[] = [];
+  const foreignRows: EventProjectionFileEditMessage[] = [];
+  for (const row of existingRows) {
+    if (haveCompatibleEventProjectionMessageScope(row, scopeFields)) {
+      compatibleRows.push(row);
+    } else {
+      foreignRows.push(row);
+    }
+  }
+  const foreignMessageIds = new Set(foreignRows.map((row) => row.id));
+  const scopedCallKey = scopedFileEditCallKey(partial.callId, scopeFields);
   const stdoutBuffer =
-    state.fileEditStdoutBuffersByCallId.get(partial.callId) ??
+    state.fileEditStdoutBuffersByScopedCallKey.get(scopedCallKey) ??
     createVisibleTextBuffer();
-  // Provider stdout is per call, so split file-edit rows for the same call
-  // intentionally share one buffer.
-  state.fileEditStdoutBuffersByCallId.set(partial.callId, stdoutBuffer);
+  state.fileEditStdoutBuffersByScopedCallKey.set(scopedCallKey, stdoutBuffer);
 
   const partialStdout = fileEditPartialStdout(partial);
   if (partialStdout) {
@@ -640,10 +743,8 @@ export function upsertFileEdit(
   const stdout = getVisibleTextBufferText(stdoutBuffer);
   const partialChanges = fileEditPartialChanges(partial);
   if (partialChanges && partialChanges.length > 0) {
-    // A later change list is authoritative for the call: rows absent from the
-    // new list are dropped so stale split file-edit rows do not linger.
     const existingRowsByMatchKey =
-      groupFileEditRowsByChangeMatchKey(existingRows);
+      groupFileEditRowsByChangeMatchKey(compatibleRows);
     const usedRowIds = new Set<string>();
     const nextRows: EventProjectionFileEditMessage[] = [];
     for (const entry of buildFileEditChangeEntries(
@@ -672,7 +773,12 @@ export function upsertFileEdit(
         createFileEditMessage({
           callId: partial.callId,
           change: entry.change,
-          messageKey: entry.messageKey,
+          messageKey: resolveScopedFileEditMessageKey({
+            baseKey: entry.messageKey,
+            foreignMessageIds,
+            scopeFields,
+            threadId,
+          }),
           meta,
           partial,
           scopeFields,
@@ -682,18 +788,17 @@ export function upsertFileEdit(
       );
     }
 
-    replaceFileEditMessagesForCall(state, partial.callId, nextRows);
-    state.fileEditsByCallId.set(partial.callId, nextRows);
+    const allRows = [...foreignRows, ...nextRows];
+    replaceFileEditMessagesForCall(state, partial.callId, allRows);
+    state.fileEditsByCallId.set(partial.callId, allRows);
     return;
   }
 
   const changes =
-    existingRows.length > 0
-        ? existingRows.map(() => null)
-        : [null];
+    compatibleRows.length > 0 ? compatibleRows.map(() => null) : [null];
 
   for (const [changeIndex, change] of changes.entries()) {
-    const existing = existingRows[changeIndex];
+    const existing = compatibleRows[changeIndex];
     if (existing) {
       updateFileEditMessage(
         existing,
@@ -709,18 +814,26 @@ export function upsertFileEdit(
     const message = createFileEditMessage({
       callId: partial.callId,
       change,
-      messageKey: fileEditMessageKey(partial.callId, change, changeIndex),
+      messageKey: resolveScopedFileEditMessageKey({
+        baseKey: fileEditMessageKey(partial.callId, change, changeIndex),
+        foreignMessageIds,
+        scopeFields,
+        threadId,
+      }),
       meta,
       partial,
       scopeFields,
       stdout,
       threadId,
     });
-    existingRows.push(message);
+    compatibleRows.push(message);
     state.messages.push(message);
   }
 
-  state.fileEditsByCallId.set(partial.callId, existingRows);
+  state.fileEditsByCallId.set(partial.callId, [
+    ...foreignRows,
+    ...compatibleRows,
+  ]);
 }
 
 export function onCompactionBegin(
@@ -741,6 +854,8 @@ export function onCompactionBegin(
     existing.status = "pending";
     existing.title = "Compacting context";
     existing.detail = payload.detail ?? existing.detail;
+    existing.parentToolCallId =
+      payload.parentToolCallId ?? existing.parentToolCallId;
     return;
   }
 
@@ -759,6 +874,9 @@ export function onCompactionBegin(
     opType: "compaction",
     title: "Compacting context",
     detail: payload.detail,
+    ...(payload.parentToolCallId
+      ? { parentToolCallId: payload.parentToolCallId }
+      : {}),
     status: "pending",
   };
   state.openCompactionsByKey.set(payload.key, message);
@@ -780,6 +898,8 @@ export function onCompactionEnd(
     existing.status = "completed";
     existing.title = "Context compacted";
     existing.detail = payload.detail ?? existing.detail;
+    existing.parentToolCallId =
+      payload.parentToolCallId ?? existing.parentToolCallId;
     state.openCompactionsByKey.delete(payload.key);
     state.finalizedCompactionKeys.add(payload.key);
     return;
@@ -804,20 +924,39 @@ export function onCompactionEnd(
     opType: "compaction",
     title: "Context compacted",
     detail: payload.detail,
+    ...(payload.parentToolCallId
+      ? { parentToolCallId: payload.parentToolCallId }
+      : {}),
     status: "completed",
   });
   state.finalizedCompactionKeys.add(payload.key);
 }
 
-/**
- * Turn-end finalization is provisional: keep the compaction open so a later
- * explicit compaction completion can override the inferred error/interruption.
- */
+function finalizeOpenCompaction(
+  message: EventProjectionOperationMessage,
+  meta: EventMeta,
+  status: CompactionTurnFinalizationStatus,
+  detail: string | undefined,
+): void {
+  message.sourceSeqEnd = Math.max(message.sourceSeqEnd, meta.seq);
+  message.createdAt = Math.max(message.createdAt, meta.createdAt);
+  message.completedAt = meta.createdAt;
+  message.status = status;
+  message.title =
+    status === "error"
+      ? "Context compaction failed"
+      : status === "completed"
+        ? "Context compaction skipped"
+        : "Context compaction interrupted";
+  message.detail = detail ?? message.detail;
+}
+
 export function finalizeOpenCompactionsForTurn(
   args: FinalizeOpenCompactionsForTurnArgs,
-): void {
-  if (!args.turnId) return;
+): boolean {
+  if (!args.turnId) return false;
 
+  let settledPending = false;
   for (const message of args.state.openCompactionsByKey.values()) {
     if (
       message.threadId !== args.threadId ||
@@ -827,14 +966,26 @@ export function finalizeOpenCompactionsForTurn(
       continue;
     }
 
-    message.sourceSeqEnd = Math.max(message.sourceSeqEnd, args.meta.seq);
-    message.createdAt = Math.max(message.createdAt, args.meta.createdAt);
-    message.completedAt = args.meta.createdAt;
-    message.status = args.status;
-    message.title =
-      args.status === "error"
-        ? "Context compaction failed"
-        : "Context compaction interrupted";
-    message.detail = args.detail ?? message.detail;
+    if (message.status === "pending") {
+      settledPending = true;
+    }
+    finalizeOpenCompaction(message, args.meta, args.status, args.detail);
+  }
+  return settledPending;
+}
+
+export function interruptOpenCompactions(
+  args: InterruptOpenCompactionsArgs,
+): void {
+  for (const message of args.state.openCompactionsByKey.values()) {
+    if (
+      message.threadId !== args.threadId ||
+      message.status !== "pending" ||
+      message.sourceSeqStart > args.meta.seq
+    ) {
+      continue;
+    }
+
+    finalizeOpenCompaction(message, args.meta, "interrupted", undefined);
   }
 }

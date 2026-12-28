@@ -6,16 +6,19 @@ import {
   useRef,
   useState,
   type KeyboardEventHandler,
-  type PointerEventHandler,
   type ReactNode,
 } from "react";
 import type {
   SystemExecutionOptionsModelLoadError,
   SystemProvidersQuery,
 } from "@bb/server-contract";
-import { type ReasoningLevel } from "@bb/domain";
-import { stripModelBrandPrefix } from "./model-brand-prefix";
-import { REASONING_LABELS } from "@/lib/reasoning-labels";
+import type { ReasoningLevel } from "@bb/domain";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  stripModelBrandPrefix,
+  type ProviderPickerOption,
+} from "./model-brand-prefix";
+import { fastServiceTierLabel } from "@/lib/reasoning-labels";
 import { Button } from "@bb/shared-ui/button";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
@@ -31,7 +34,9 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@bb/shared-ui/popover";
+import { Skeleton } from "@bb/shared-ui/skeleton";
 import { Switch } from "@bb/shared-ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@bb/shared-ui/toggle-group";
 import { LIST_HOVER_TRANSITION } from "@bb/shared-ui/motion";
 import {
   MENU_ITEM_LAST_HOVERED_CLASS,
@@ -39,16 +44,23 @@ import {
   useMenuItemHover,
 } from "@bb/shared-ui/menu-item-hover";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { useSystemExecutionOptions } from "@/hooks/queries/system-queries";
+import {
+  prefetchSystemExecutionOptions,
+  useSystemExecutionOptions,
+} from "@/hooks/queries/system-queries";
+import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
-import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import {
   OPTION_BASE_CLASS_NAME,
   OPTION_INTERACTIVE_CLASS_NAME,
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
-  type PickerOption,
-} from "./OptionPicker";
+} from "@bb/shared-ui/option-display";
+import { type PickerOption } from "./OptionPicker";
+import { PickerLoadingRows } from "./PickerLoadingRows";
+import type { ModelPickerOption } from "./model-picker-option";
+import { searchPickerOptions } from "./picker-search";
+import { useResetPickerScroll } from "./useResetPickerScroll";
 import {
   formatModelLoadErrorText,
   ModelLoadErrorMessage,
@@ -57,32 +69,70 @@ import {
   useAppCommandContext,
   useAppCommandHandler,
   useAppCommandShortcut,
+  useIndexedAppCommandHandlers,
 } from "@/components/commands/AppCommandProvider";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
+import { isEditableKeyboardTarget } from "@/lib/app-keybindings";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import {
-  ownsModelPickerChord,
+  ownsModelPickerCycleChord,
   resolveModelPickerToggle,
   type ModelPickerScope,
 } from "./modelPickerToggle";
-import { nextCycleValue } from "./modelPickerCycle";
+import {
+  cycleReasoningValue,
+  nextCycleValue,
+  previousCycleValue,
+} from "./modelPickerCycle";
 
 interface ModelLabelParts {
   base: string;
   tag: string | null;
 }
 
+interface ResolvedProviderPreview {
+  providerId: string;
+  model: string;
+  reasoningLevel: ReasoningLevel;
+  supportsServiceTier: boolean;
+}
+
+export interface ModelReasoningPickerHandoffSelection {
+  providerId: string;
+  model: string;
+  reasoningLevel: ReasoningLevel;
+}
+
+export interface ModelReasoningPickerHandoff {
+  sourceProviderId: string;
+  active: boolean;
+  onStart: () => void;
+  onExit: () => void;
+  onSelect: (selection: ModelReasoningPickerHandoffSelection) => void;
+}
+
 const FAILED_TO_LOAD_MODELS_LABEL = "Failed to load models";
+const EMPTY_MODEL_OPTIONS: readonly ModelPickerOption[] = [];
+const preserveModelLabel = (displayName: string): string => displayName;
+const MODEL_CYCLE_COMMANDS = [
+  "modelPicker.cycleModel",
+  "modelPicker.cycleModelBackward",
+] as const;
+const PROVIDER_CYCLE_COMMANDS = [
+  "modelPicker.cycleProvider",
+  "modelPicker.cycleProviderBackward",
+] as const;
+const REASONING_CYCLE_COMMANDS = [
+  "modelPicker.cycleReasoning",
+  "modelPicker.cycleReasoningBackward",
+] as const;
 
-// Below this many models (primary + selected-only) the list is short enough to
-// scan by eye, so the search box is more clutter than help.
 const MODEL_SEARCH_MIN_OPTIONS = 5;
-const MODEL_PICKER_MENU_WIDTH_CLASS_NAME = "w-max min-w-52 max-w-80";
+const MODEL_PICKER_MENU_WIDTH_CLASS_NAME = "w-max min-w-64 max-w-80";
 
-// Splits a trailing parenthetical off a model label (e.g. "Opus 4.8 (1M)" →
-// base "Opus 4.8", tag "1M") so the tag can render as a small, muted suffix
-// without the parentheses. Labels without a trailing "(…)" pass through
-// unchanged (tag null).
+const HANDOFF_DRAWER_TOP_CLASS_NAME =
+  "[&>[data-persistent-drawer-handle]]:w-full [&>[data-persistent-drawer-handle]]:rounded-t-xl [&>[data-persistent-drawer-handle]]:bg-background";
+
 function splitModelLabelTag(label: string): ModelLabelParts {
   const match = label.match(/^(.*\S)\s*\(([^()]+)\)$/u);
   if (!match) {
@@ -91,53 +141,8 @@ function splitModelLabelTag(label: string): ModelLabelParts {
   return { base: match[1], tag: match[2] };
 }
 
-/**
- * Build a loose fuzzy RegExp from a plain-text query.
- * Each character is matched in order with `.*` between them, so
- * "gpt4" matches "GPT-4 Turbo".
- */
-export function buildFuzzyRegex(query: string): RegExp {
-  const pattern = query
-    .split("")
-    .map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join(".*");
-  return new RegExp(pattern, "i");
-}
-
-// Filter options by fuzzy-matching against text the caller derives from each
-// option. Pass the *rendered* text (see `modelSearchText`) so search matches
-// what the user actually sees on screen.
-function fuzzyFilter<T>(
-  options: readonly T[],
-  normalizedQuery: string,
-  getText: (option: T) => string,
-): readonly T[] {
-  if (!normalizedQuery) return options;
-  const regex = buildFuzzyRegex(normalizedQuery);
-  return options.filter((option) => regex.test(getText(option)));
-}
-
-// The text a model row is matched against: the visible (brand-stripped) label
-// plus the raw model id, so typing either the on-screen label or the id finds
-// the model. Filtering on the raw label would match brand words that were
-// stripped from the rendered row, surprising the user.
-function modelSearchText(
-  option: PickerOption<string>,
-  providerId: string,
-): string {
-  return `${stripModelBrandPrefix(option.label, providerId)} ${option.value}`;
-}
-
-/**
- * A keyboard-navigable row in the model list. Each entry maps 1:1 to a rendered,
- * highlightable row and drives arrow movement, Enter handling, and the active
- * descendant id — so the fragile hand-computed index math lives in one tested
- * place. The desktop "More models" submenu is intentionally excluded (it stays
- * pointer/native-focus driven); during an active search its filtered options are
- * flattened inline instead, keeping every match reachable from the keyboard.
- */
-export type ModelNavRow =
-  | { kind: "model"; option: PickerOption<string> }
+type ModelNavRow =
+  | { kind: "model"; option: ModelPickerOption }
   | { kind: "more-toggle" };
 
 export function buildModelNavRows({
@@ -147,25 +152,23 @@ export function buildModelNavRows({
   isSearching,
   showMoreModels,
 }: {
-  modelOptions: readonly PickerOption<string>[];
-  moreModelOptions: readonly PickerOption<string>[];
+  modelOptions: readonly ModelPickerOption[];
+  moreModelOptions: readonly ModelPickerOption[];
   isCompactViewport: boolean;
   isSearching: boolean;
   showMoreModels: boolean;
 }): ModelNavRow[] {
-  const rows: ModelNavRow[] = modelOptions.map(
-    (option): ModelNavRow => ({ kind: "model", option }),
-  );
+  const rows: ModelNavRow[] = modelOptions.map((option): ModelNavRow => ({
+    kind: "model",
+    option,
+  }));
   if (moreModelOptions.length === 0) return rows;
 
-  // While searching, flatten every match into one list so results otherwise
-  // hidden behind the compact toggle or the desktop submenu stay reachable.
   if (isSearching) {
     for (const option of moreModelOptions) rows.push({ kind: "model", option });
     return rows;
   }
 
-  // Compact (not searching): a toggle expands the extra models inline.
   if (isCompactViewport) {
     rows.push({ kind: "more-toggle" });
     if (showMoreModels) {
@@ -175,68 +178,40 @@ export function buildModelNavRows({
     }
   }
 
-  // Desktop (not searching): the extra models live in the hover submenu, which
-  // is rendered separately and left out of keyboard nav.
   return rows;
 }
 
 interface ModelReasoningPickerProps {
-  // Provider state
   providerRouting?: SystemProvidersQuery;
-  providerOptions: readonly PickerOption<string>[];
+  providerOptions: readonly ProviderPickerOption[];
   selectedProviderId: string;
-  /** Omit to render the provider as locked (tabs hidden, can't preview). */
   onSelectedProviderChange?: (value: string) => void;
+  onProviderPreviewResolved?: (value: ResolvedProviderPreview) => void;
+  requireVerifiedProviderPreview?: boolean;
   hasMultipleProviders: boolean;
-  // Model state
   modelValue: string;
-  modelOptions: readonly PickerOption<string>[];
-  /** Models rendered behind a collapsed "More models" row. */
-  moreModelOptions?: readonly PickerOption<string>[];
+  modelOptions: readonly ModelPickerOption[];
+  moreModelOptions?: readonly ModelPickerOption[];
   modelIsLoading?: boolean;
   modelLoadFailed?: boolean;
   modelLoadError?: SystemExecutionOptionsModelLoadError | null;
   onModelChange: (value: string) => void;
-  /**
-   * Optional case-normaliser for raw model names returned by a previewed
-   * provider. The picker itself drops the brand prefix at render — callers
-   * only need to pass this when the preview API returns un-cased ids.
-   */
   formatModelLabel?: (displayName: string) => string;
-  // Reasoning state — supported efforts are per-model, so callers derive
-  // these options from the SELECTED model and reconcile the level on model
-  // change via `reconcileReasoningLevel` in @bb/domain.
   reasoningValue: ReasoningLevel;
   reasoningOptions: readonly PickerOption<ReasoningLevel>[];
   onReasoningChange: (value: ReasoningLevel) => void;
-  // Fast mode / service tier
   fastModeEnabled: boolean;
   onFastModeChange: (enabled: boolean) => void;
   showFastModeToggle: boolean;
+  commandShortcutsEnabled?: boolean;
   serviceTierSupportByProvider?: Record<string, boolean>;
   className?: string;
-  /** Render with the dim, hover-to-foreground treatment used inside the prompt box. */
+  fastModeLabel?: string;
   muted?: boolean;
-  /** Render with the popover open on mount. Story-only escape hatch. */
-  defaultOpen?: boolean;
-  /** Whether the popover blocks page interaction. Defaults to true. */
   modal?: boolean;
-  /**
-   * Render the trigger as a non-interactive, dimmed label showing the same
-   * model/reasoning summary — the popover never opens. Used by read-only
-   * surfaces (e.g. the side chat) so they render the identical control as their
-   * interactive counterpart, just disabled.
-   */
+  align?: "start" | "center" | "end";
   disabled?: boolean;
-  footerAction?: ModelReasoningPickerFooterAction;
-}
-
-export interface ModelReasoningPickerFooterAction {
-  label: string;
-  onClick: () => void;
-  disabled?: boolean;
-  title?: string;
-  iconName?: IconName;
+  handoff?: ModelReasoningPickerHandoff;
 }
 
 export function ModelReasoningPicker({
@@ -244,6 +219,8 @@ export function ModelReasoningPicker({
   providerRouting,
   selectedProviderId,
   onSelectedProviderChange,
+  onProviderPreviewResolved,
+  requireVerifiedProviderPreview = false,
   hasMultipleProviders,
   modelValue,
   modelOptions,
@@ -259,39 +236,59 @@ export function ModelReasoningPicker({
   fastModeEnabled,
   onFastModeChange,
   showFastModeToggle,
+  commandShortcutsEnabled = true,
   serviceTierSupportByProvider,
   className,
+  fastModeLabel,
   muted,
-  defaultOpen = false,
   modal = true,
+  align = "start",
   disabled,
-  footerAction,
+  handoff,
 }: ModelReasoningPickerProps) {
   const isCompactViewport = useIsCompactViewport();
-  const isPointerCoarse = usePointerCoarse();
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const toggleShortcut = useAppCommandShortcut("modelPicker.toggle");
+  const registeredToggleShortcut = useAppCommandShortcut("modelPicker.toggle");
+  const toggleShortcut = commandShortcutsEnabled
+    ? registeredToggleShortcut
+    : null;
   const [searchQuery, setSearchQuery] = useState("");
+  const listRef = useResetPickerScroll<HTMLDivElement>(searchQuery);
   const [activeIndex, setActiveIndex] = useState(-1);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  const isSearching = normalizedQuery.length > 0;
-  // Unique per picker instance so the active-descendant ids never collide when
-  // more than one ModelReasoningPicker is mounted on the page.
+  const isSearching = searchQuery.trim().length > 0;
   const navId = useId();
   const listboxId = `${navId}-listbox`;
   const optionDomId = (index: number) => `${navId}-opt-${index}`;
 
-  // While the popover is open, the user can browse other providers without
-  // committing. `previewProviderId` tracks which provider tab is active;
-  // null means "showing the committed provider".
   const [previewProviderId, setPreviewProviderId] = useState<string | null>(
     null,
   );
-  // "More models" expansion is per-open: it resets when the popover closes.
   const [showMoreModels, setShowMoreModels] = useState(false);
   const [moreModelsOpen, setMoreModelsOpen] = useState(false);
+  const [trackedSelectedProviderId, setTrackedSelectedProviderId] =
+    useState(selectedProviderId);
+  const [browsingHandoff, setHandoffMode] = useState(false);
+  const handoffMode =
+    handoff !== undefined && (handoff.active || browsingHandoff);
+  const [handoffReasoningLevel, setHandoffReasoningLevel] =
+    useState<ReasoningLevel | null>(null);
+
+  if (trackedSelectedProviderId !== selectedProviderId) {
+    setTrackedSelectedProviderId(selectedProviderId);
+    setHandoffMode(
+      open &&
+        handoff !== undefined &&
+        selectedProviderId !== handoff.sourceProviderId,
+    );
+    setHandoffReasoningLevel(null);
+    setPreviewProviderId(null);
+    setShowMoreModels(false);
+    setMoreModelsOpen(false);
+    setSearchQuery("");
+    setActiveIndex(-1);
+  }
 
   const activeProviderId = previewProviderId ?? selectedProviderId;
 
@@ -311,6 +308,32 @@ export function ModelReasoningPicker({
     hasMultipleProviders &&
     onSelectedProviderChange !== undefined &&
     providerOptions.length > 1;
+  const queryClient = useQueryClient();
+  const prefetchRoutingEnvironmentId = providerRouting?.environmentId;
+  const prefetchRoutingHostId = providerRouting?.hostId;
+  const siblingIdsKey = providerOptions
+    .map((option) => option.value)
+    .filter((id) => id !== selectedProviderId)
+    .join("\0");
+  useEffect(() => {
+    if (!open || !canSwitchProviders || siblingIdsKey.length === 0) {
+      return;
+    }
+    prefetchSystemExecutionOptions(queryClient, {
+      routing: {
+        environmentId: prefetchRoutingEnvironmentId,
+        hostId: prefetchRoutingHostId,
+      },
+      providerIds: siblingIdsKey.split("\0"),
+    });
+  }, [
+    canSwitchProviders,
+    open,
+    prefetchRoutingEnvironmentId,
+    prefetchRoutingHostId,
+    queryClient,
+    siblingIdsKey,
+  ]);
   const hasAlternateSelectionPath =
     modelOptions.length > 0 ||
     (selectedModelLoadErrorMatches && canSwitchProviders);
@@ -321,13 +344,10 @@ export function ModelReasoningPicker({
           providerLabel: selectedProviderLabel,
         })
       : "Could not load models.";
-  // Strip the brand prefix at render — the trigger always shows the committed
-  // provider, so we use `selectedProviderId` (not `activeProviderId`, which
-  // can be a preview).
   const triggerModelLabel = modelIsLoading
     ? "Loading models..."
     : hasSelectedModel
-      ? stripModelBrandPrefix(selectedModelLabel, selectedProviderId)
+      ? stripModelBrandPrefix(selectedModelLabel, selectedProvider?.brandPrefix)
       : selectedModelLoadFailed
         ? hasAlternateSelectionPath
           ? "Select model"
@@ -349,9 +369,6 @@ export function ModelReasoningPicker({
     ? (selectedReasoningOption?.label ?? null)
     : null;
 
-  // Preview other providers without committing. Shares its cache key with the
-  // committed `useSystemExecutionOptions` call in the caller's hook so
-  // committing is a cache hit, not a refetch.
   const isPreviewing =
     previewProviderId !== null && previewProviderId !== selectedProviderId;
   const previewQuery = useSystemExecutionOptions({
@@ -359,62 +376,84 @@ export function ModelReasoningPicker({
     ...providerRouting,
     providerId: isPreviewing ? previewProviderId : undefined,
   });
+  const previewCatalogIsVerified =
+    isPreviewing &&
+    previewQuery.data !== undefined &&
+    !previewQuery.isPlaceholderData &&
+    !previewQuery.isError &&
+    previewQuery.data.modelLoadError === null;
+  const previewSelectionBlocked =
+    requireVerifiedProviderPreview && isPreviewing && !previewCatalogIsVerified;
 
-  const previewModelOptions = useMemo((): readonly PickerOption<string>[] => {
-    if (!isPreviewing) return modelOptions;
-    const models = previewQuery.data?.models;
-    if (!models || models.length === 0) return [];
-    return models.map((model) => ({
-      value: model.model,
-      label: formatModelLabel
-        ? formatModelLabel(model.displayName || model.model)
-        : model.displayName || model.model,
-    }));
-  }, [isPreviewing, modelOptions, previewQuery.data?.models, formatModelLabel]);
-  const previewMoreModelOptions =
-    useMemo((): readonly PickerOption<string>[] => {
-      if (!isPreviewing) return moreModelOptions;
-      const models = previewQuery.data?.selectedOnlyModels;
-      if (!models || models.length === 0) return [];
-      return models.map((model) => ({
-        value: model.model,
-        label: formatModelLabel
-          ? formatModelLabel(model.displayName || model.model)
-          : model.displayName || model.model,
-      }));
-    }, [
-      isPreviewing,
-      moreModelOptions,
-      previewQuery.data?.selectedOnlyModels,
+  const previewProvider = useMemo(
+    () =>
+      isPreviewing
+        ? previewQuery.data?.providers.find(
+            (provider) => provider.id === previewProviderId,
+          )
+        : undefined,
+    [isPreviewing, previewProviderId, previewQuery.data?.providers],
+  );
+  const previewSelection = useMemo(
+    () =>
+      isPreviewing
+        ? resolveModelCatalogSelection({
+            models: previewQuery.data?.models ?? [],
+            selectedOnlyModels: previewQuery.data?.selectedOnlyModels ?? [],
+            selectedModel: "",
+            preferredReasoningLevel: reasoningValue,
+            provider: previewProvider,
+            catalogIsVerified: previewCatalogIsVerified,
+            formatModelLabel: formatModelLabel ?? preserveModelLabel,
+          })
+        : null,
+    [
       formatModelLabel,
-    ]);
-  // While previewing, the reasoning levels belong to the previewed provider's
-  // default model (each provider exposes its own set), so the section reflects
-  // the tab on screen rather than the committed model.
-  const previewDefaultModel = useMemo(() => {
-    if (!isPreviewing) return undefined;
-    const models = previewQuery.data?.models;
-    if (!models || models.length === 0) return undefined;
-    return models.find((model) => model.isDefault) ?? models[0];
-  }, [isPreviewing, previewQuery.data?.models]);
-  const previewReasoningOptions =
-    useMemo((): readonly PickerOption<ReasoningLevel>[] => {
-      if (!previewDefaultModel) return [];
-      const seen = new Set<ReasoningLevel>();
-      const options: PickerOption<ReasoningLevel>[] = [];
-      for (const effort of previewDefaultModel.supportedReasoningEfforts) {
-        if (seen.has(effort.reasoningEffort)) continue;
-        seen.add(effort.reasoningEffort);
-        options.push({
-          value: effort.reasoningEffort,
-          label: REASONING_LABELS[effort.reasoningEffort],
-        });
-      }
-      return options;
-    }, [previewDefaultModel]);
+      isPreviewing,
+      previewCatalogIsVerified,
+      previewProvider,
+      previewQuery.data?.models,
+      previewQuery.data?.selectedOnlyModels,
+      reasoningValue,
+    ],
+  );
+  const previewModelOptions = previewSelection?.modelOptions ?? modelOptions;
+  const previewMoreModelOptions =
+    previewSelection?.moreModelOptions ?? moreModelOptions;
+  useEffect(() => {
+    if (
+      !previewCatalogIsVerified ||
+      !previewProviderId ||
+      !previewSelection?.selectedModel
+    ) {
+      return;
+    }
+    const provider = previewQuery.data?.providers.find(
+      (candidate) => candidate.id === previewProviderId,
+    );
+    onProviderPreviewResolved?.({
+      providerId: previewProviderId,
+      model: previewSelection.selectedModel,
+      reasoningLevel: previewSelection.reasoningLevel,
+      supportsServiceTier: provider?.capabilities.supportsServiceTier ?? false,
+    });
+  }, [
+    onProviderPreviewResolved,
+    previewCatalogIsVerified,
+    previewProviderId,
+    previewQuery.data?.providers,
+    previewSelection,
+  ]);
   const activeReasoningOptions = isPreviewing
-    ? previewReasoningOptions
+    ? (previewSelection?.reasoningOptions ?? [])
     : reasoningOptions;
+  const activeReasoningValue: ReasoningLevel | "" = handoffMode
+    ? (handoffReasoningLevel ??
+      (isPreviewing ? previewSelection?.reasoningLevel : reasoningValue) ??
+      "")
+    : isPreviewing
+      ? ""
+      : reasoningValue;
   const activeModelLoadError = isPreviewing
     ? (previewQuery.data?.modelLoadError ?? null)
     : (modelLoadError ?? null);
@@ -440,35 +479,45 @@ export function ModelReasoningPicker({
   const activeModelFailureMessage =
     activeModelLoadErrorMessage ?? "Could not load models.";
   const activeModelOptions = previewModelOptions;
-  const activeMoreModelOptions = previewMoreModelOptions;
+  const activeMoreModelOptions = previewSelectionBlocked
+    ? EMPTY_MODEL_OPTIONS
+    : previewMoreModelOptions;
   const hasActiveModelOptions = activeModelOptions.length > 0;
   const activeModelErrorIsProviderSpecific =
     activeModelLoadErrorMatches && activeModelLoadError !== null;
   const isShowingModelError =
     !activeModelIsLoading && !hasActiveModelOptions && activeModelLoadFailed;
   const showProviderTabs =
-    hasMultipleProviders &&
-    onSelectedProviderChange !== undefined &&
+    (handoffMode || canSwitchProviders) &&
     providerOptions.length > 1 &&
     (!isShowingModelError || activeModelErrorIsProviderSpecific);
 
-  // Filtered model lists (client-side fuzzy search scoped to the active
-  // provider). Matching uses the rendered (brand-stripped) label plus the model
-  // id so search reflects what the user sees.
+  const activeBrandPrefix = activeProvider?.brandPrefix;
   const filteredModelOptions = useMemo(() => {
-    return fuzzyFilter(activeModelOptions, normalizedQuery, (option) =>
-      modelSearchText(option, activeProviderId),
-    );
-  }, [activeModelOptions, normalizedQuery, activeProviderId]);
+    if (!isSearching) {
+      return activeModelOptions;
+    }
+    return searchPickerOptions({
+      options: [...activeModelOptions, ...activeMoreModelOptions],
+      query: searchQuery,
+      getLabel: (option) =>
+        stripModelBrandPrefix(option.label, activeBrandPrefix),
+      getAliases: (option) =>
+        option.routeProviderId
+          ? [option.routeProviderId, option.value]
+          : [option.value],
+    });
+  }, [
+    activeBrandPrefix,
+    activeModelOptions,
+    activeMoreModelOptions,
+    isSearching,
+    searchQuery,
+  ]);
+  const filteredMoreModelOptions = isSearching
+    ? EMPTY_MODEL_OPTIONS
+    : activeMoreModelOptions;
 
-  const filteredMoreModelOptions = useMemo(() => {
-    return fuzzyFilter(activeMoreModelOptions, normalizedQuery, (option) =>
-      modelSearchText(option, activeProviderId),
-    );
-  }, [activeMoreModelOptions, normalizedQuery, activeProviderId]);
-
-  // The single navigable-row model that drives arrow keys, Enter, active
-  // highlighting, and active-descendant ids.
   const navRows = useMemo(
     () =>
       buildModelNavRows({
@@ -487,20 +536,19 @@ export function ModelReasoningPicker({
     ],
   );
 
-  // The active index clamped to the rows currently on screen. When the list
-  // shrinks (e.g. the query narrows it) a now-out-of-range index simply reads as
-  // "nothing highlighted" until the user arrows again — no reactive clamping
-  // effect required, and it can never point past the end.
   const highlightedIndex =
     activeIndex >= 0 && activeIndex < navRows.length ? activeIndex : -1;
 
-  // When previewing a different provider, resolve fast-mode toggle from that
-  // provider's capabilities instead of the committed provider's.
   const effectiveShowFastModeToggle =
+    !handoffMode &&
     hasActiveModelOptions &&
     (serviceTierSupportByProvider
       ? (serviceTierSupportByProvider[activeProviderId] ?? false)
       : showFastModeToggle);
+  const effectiveFastModeLabel = isPreviewing
+    ? fastServiceTierLabel(previewProvider)
+    : (fastModeLabel ?? "Fast");
+  const fastModeText = `${effectiveFastModeLabel} mode`;
   const showSelectedFastMode =
     hasSelectedModel && fastModeEnabled && modelOptions.length > 0;
   const showReasoningSection =
@@ -510,18 +558,23 @@ export function ModelReasoningPicker({
       ? hasActiveModelOptions && !activeModelIsLoading
       : hasSelectedModel && !modelIsLoading && !selectedModelLoadFailed);
 
-  // Reset the per-open browse state (previewed tab + "More models" expansion).
-  // This runs when the popover content UNMOUNTS — i.e. after the close
-  // animation finishes — not synchronously on close. Resetting on close would
-  // snap the visible tab back to the committed provider mid-animation; deferring
-  // it to unmount keeps the closing dropdown showing whatever was on screen.
   const resetBrowseState = useCallback(() => {
+    setHandoffMode(false);
+    setHandoffReasoningLevel(null);
     setPreviewProviderId(null);
     setShowMoreModels(false);
     setMoreModelsOpen(false);
     setSearchQuery("");
     setActiveIndex(-1);
   }, []);
+  const handleMobileContentAnimationEnd = useCallback(
+    (isOpen: boolean) => {
+      if (!isOpen) {
+        resetBrowseState();
+      }
+    },
+    [resetBrowseState],
+  );
 
   const openSub = useCallback(() => {
     setMoreModelsOpen(true);
@@ -529,22 +582,115 @@ export function ModelReasoningPicker({
 
   const handleModelSelect = useCallback(
     (model: string) => {
-      // Commit the previewed provider if it differs from the current one.
-      // Preview is only reachable when the picker is unlocked, so onChange
-      // is guaranteed to be set when isPreviewing is true.
-      if (isPreviewing) {
-        onSelectedProviderChange?.(previewProviderId!);
+      if (previewSelectionBlocked) return;
+      if (handoff !== undefined && handoffMode) {
+        handoff.onSelect({
+          providerId: activeProviderId,
+          model,
+          reasoningLevel:
+            handoffReasoningLevel ??
+            (isPreviewing ? previewSelection?.reasoningLevel : undefined) ??
+            reasoningValue,
+        });
+        setMoreModelsOpen(false);
+        return;
       }
       onModelChange(model);
       setMoreModelsOpen(false);
       setPreviewProviderId(null);
     },
-    [isPreviewing, onModelChange, onSelectedProviderChange, previewProviderId],
+    [
+      activeProviderId,
+      handoff,
+      handoffMode,
+      handoffReasoningLevel,
+      isPreviewing,
+      onModelChange,
+      previewSelection,
+      previewSelectionBlocked,
+      reasoningValue,
+    ],
   );
 
-  // Scope Cmd+Shift+M and the cycle chords to one composer of the focused pane.
-  // Standalone/single-pane surfaces have no pane context and default to
-  // focused/non-split.
+  const handleHandoffProviderSelect = useCallback(
+    (providerId: string) => {
+      handoff?.onStart();
+      setHandoffMode(true);
+      setPreviewProviderId(
+        providerId === selectedProviderId ? null : providerId,
+      );
+      setHandoffReasoningLevel(null);
+      setShowMoreModels(false);
+      setMoreModelsOpen(false);
+      setSearchQuery("");
+      setActiveIndex(-1);
+    },
+    [handoff, selectedProviderId],
+  );
+  const handleProviderSelect = useCallback(
+    (providerId: string) => {
+      if (
+        open &&
+        handoff !== undefined &&
+        (handoffMode || providerId !== handoff.sourceProviderId)
+      ) {
+        handleHandoffProviderSelect(providerId);
+        return;
+      }
+      onSelectedProviderChange?.(providerId);
+      const nextPreviewProviderId =
+        open && providerId !== selectedProviderId ? providerId : null;
+      setPreviewProviderId(nextPreviewProviderId);
+      setSearchQuery("");
+      setActiveIndex(-1);
+    },
+    [
+      handoff,
+      handoffMode,
+      handleHandoffProviderSelect,
+      onSelectedProviderChange,
+      open,
+      selectedProviderId,
+    ],
+  );
+  const startHandoffMode = useCallback(() => {
+    handleHandoffProviderSelect(selectedProviderId);
+  }, [handleHandoffProviderSelect, selectedProviderId]);
+  const exitHandoffMode = useCallback(() => {
+    setHandoffMode(false);
+    setHandoffReasoningLevel(null);
+    setPreviewProviderId(null);
+    setSearchQuery("");
+    handoff?.onExit();
+  }, [handoff]);
+
+  const handleReasoningSelect = useCallback(
+    (level: ReasoningLevel) => {
+      if (previewSelectionBlocked) return;
+      if (handoffMode) {
+        setHandoffReasoningLevel(level);
+        if (!isPreviewing) {
+          onReasoningChange(level);
+        }
+        return;
+      }
+      if (isPreviewing && previewSelection?.selectedModel) {
+        onModelChange(previewSelection.selectedModel);
+      }
+      onReasoningChange(level);
+      setPreviewProviderId(null);
+      setMoreModelsOpen(false);
+    },
+    [
+      handoffMode,
+      isPreviewing,
+      previewSelection,
+      onModelChange,
+      onReasoningChange,
+      previewSelectionBlocked,
+    ],
+  );
+
   const paneContext = useOptionalPaneContext();
   const isFocusedPane = paneContext?.isFocused ?? true;
   const isSplitPane = paneContext?.isSplitPane ?? false;
@@ -556,8 +702,6 @@ export function ModelReasoningPicker({
         target instanceof HTMLElement
           ? target.closest("[data-app-composer]")
           : null;
-      // Two composers of the same pane share its `[data-split-pane-id]` wrapper;
-      // a lone surface has none, so this stays false there.
       const pickerPane =
         triggerRef.current?.closest("[data-split-pane-id]") ?? null;
       const caretPane = caretComposer?.closest("[data-split-pane-id]") ?? null;
@@ -565,8 +709,6 @@ export function ModelReasoningPicker({
         disabled: disabled ?? false,
         isFocusedPane,
         isSplitPane,
-        // The main/new-thread composer is primary; a side chat marks itself
-        // secondary via data-app-composer-role.
         isPrimaryComposer:
           pickerComposer?.getAttribute("data-app-composer-role") !==
           "secondary",
@@ -577,14 +719,23 @@ export function ModelReasoningPicker({
           caretComposer !== pickerComposer &&
           pickerPane !== null &&
           caretPane === pickerPane,
+        editableOutsideComposer:
+          caretComposer === null && isEditableKeyboardTarget(target),
       };
     },
     [disabled, isFocusedPane, isSplitPane],
   );
-  useAppCommandContext("modelPickerOpen", open && !disabled);
+  useAppCommandContext(
+    "modelPickerOpen",
+    commandShortcutsEnabled && open && !disabled,
+  );
+  const ownsCycleChord = (target: EventTarget | null): boolean =>
+    commandShortcutsEnabled &&
+    ownsModelPickerCycleChord({ open, ...resolveCommandScope(target) });
   useAppCommandHandler(
     "modelPicker.toggle",
     ({ target }) => {
+      if (!commandShortcutsEnabled) return false;
       const action = resolveModelPickerToggle({
         open,
         ...resolveCommandScope(target),
@@ -594,92 +745,124 @@ export function ModelReasoningPicker({
       return true;
     },
     50,
+    commandShortcutsEnabled,
   );
-  // Both cycle chords rotate the COMMITTED provider's lists, never a previewed
-  // tab's, so the shortcut means the same thing whether the popover is open or
-  // shut. A preview in progress is dropped so the visible tab keeps matching the
-  // committed selection.
-  //
-  // An in-scope chord ALWAYS returns true, even with nowhere to rotate to. A
-  // false result makes the command provider bail before `preventDefault()`, and
-  // macOS would then insert the composed Option character (Option+M → "µ") into
-  // the prompt. Owning the chord and doing nothing is the correct no-op.
-  useAppCommandHandler(
-    "modelPicker.cycleModel",
-    ({ target }) => {
-      if (!ownsModelPickerChord({ open, ...resolveCommandScope(target) })) {
-        return false;
-      }
-      const next = nextCycleValue(modelOptions, modelValue);
+  useIndexedAppCommandHandlers(
+    MODEL_CYCLE_COMMANDS,
+    (index, { target }) => {
+      if (!ownsCycleChord(target)) return false;
+      const options = handoffMode ? activeModelOptions : modelOptions;
+      const value =
+        handoffMode && isPreviewing
+          ? (previewSelection?.selectedModel ?? "")
+          : modelValue;
+      const next =
+        index === 0
+          ? nextCycleValue(options, value)
+          : previousCycleValue(options, value);
       if (next !== null) {
-        onModelChange(next);
-        setPreviewProviderId(null);
+        if (handoffMode) {
+          handleModelSelect(next);
+        } else {
+          onModelChange(next);
+          setPreviewProviderId(null);
+        }
       }
       return true;
     },
     50,
+    commandShortcutsEnabled,
   );
-  useAppCommandHandler(
-    "modelPicker.cycleReasoning",
-    ({ target }) => {
-      if (!ownsModelPickerChord({ open, ...resolveCommandScope(target) })) {
-        return false;
+  useIndexedAppCommandHandlers(
+    PROVIDER_CYCLE_COMMANDS,
+    (index, { target }) => {
+      if (!ownsCycleChord(target)) return false;
+      if (handoffMode) {
+        const next =
+          index === 0
+            ? nextCycleValue(providerOptions, activeProviderId)
+            : previousCycleValue(providerOptions, activeProviderId);
+        if (next !== null) {
+          handleHandoffProviderSelect(next);
+        }
+        return true;
       }
-      const next = nextCycleValue(reasoningOptions, reasoningValue);
-      if (next !== null) {
-        onReasoningChange(next);
-        setPreviewProviderId(null);
+      if (canSwitchProviders && onSelectedProviderChange !== undefined) {
+        const next =
+          index === 0
+            ? nextCycleValue(providerOptions, selectedProviderId)
+            : previousCycleValue(providerOptions, selectedProviderId);
+        if (next !== null) {
+          handleProviderSelect(next);
+        }
       }
       return true;
     },
     50,
+    commandShortcutsEnabled,
   );
-  const handleReasoningSelect = useCallback(
-    (level: ReasoningLevel) => {
-      // While previewing, the listed levels are the previewed provider's, so
-      // picking one commits that provider's default model at the chosen level —
-      // symmetric with picking one of its models.
-      if (isPreviewing && previewDefaultModel) {
-        onSelectedProviderChange?.(previewProviderId!);
-        onModelChange(previewDefaultModel.model);
+  useIndexedAppCommandHandlers(
+    REASONING_CYCLE_COMMANDS,
+    (index, { target }) => {
+      if (!ownsCycleChord(target)) return false;
+      const value = handoffMode ? activeReasoningValue : reasoningValue;
+      if (value === "") return true;
+      const next = cycleReasoningValue(
+        handoffMode ? activeReasoningOptions : reasoningOptions,
+        value,
+        index === 0 ? "forward" : "backward",
+      );
+      if (next !== null) {
+        if (handoffMode) {
+          handleReasoningSelect(next);
+        } else {
+          onReasoningChange(next);
+          setPreviewProviderId(null);
+        }
       }
-      onReasoningChange(level);
-      // Keep the combined picker open so the model and reasoning effort can be
-      // changed together without reopening it between selections.
-      setPreviewProviderId(null);
-      setMoreModelsOpen(false);
+      return true;
     },
-    [
-      isPreviewing,
-      previewDefaultModel,
-      previewProviderId,
-      onModelChange,
-      onReasoningChange,
-      onSelectedProviderChange,
-    ],
+    50,
+    commandShortcutsEnabled,
   );
-
-  const handleFooterActionClick = useCallback(() => {
-    if (!footerAction || footerAction.disabled) {
+  const handleReasoningArrowKeyDown: KeyboardEventHandler<HTMLElement> = (
+    event,
+  ) => {
+    if (
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      disabled ||
+      !showReasoningSection ||
+      previewSelectionBlocked ||
+      (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
+    ) {
       return;
     }
-    footerAction.onClick();
-    setOpen(false);
-    setPreviewProviderId(null);
-    setMoreModelsOpen(false);
-  }, [footerAction]);
+    if (
+      isEditableKeyboardTarget(event.target) &&
+      (event.target !== searchInputRef.current || searchQuery.length > 0)
+    ) {
+      return;
+    }
+    const index = activeReasoningOptions.findIndex(
+      (option) => option.value === activeReasoningValue,
+    );
+    if (index < 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const next =
+      activeReasoningOptions[index + (event.key === "ArrowRight" ? 1 : -1)];
+    if (next) handleReasoningSelect(next.value);
+  };
 
-  // Typing resets the highlight to "none" so a narrowing query never leaves a
-  // stale row selected; the user arrows into the fresh results.
   const handleQueryChange = useCallback((value: string) => {
     setSearchQuery(value);
     setActiveIndex(-1);
   }, []);
 
-  // Keyboard navigation inside the model list while the search input has focus.
-  // All movement/selection is driven by `navRows`, so the index math has a
-  // single source of truth shared with rendering. Arrow updates clamp any stale
-  // index (a list that shrank out from under the highlight) back into range.
   const handleSearchKeyDown = useCallback<
     KeyboardEventHandler<HTMLInputElement>
   >(
@@ -721,24 +904,14 @@ export function ModelReasoningPicker({
     [navRows, highlightedIndex, handleModelSelect],
   );
 
-  // Scroll the active item into view.
   useEffect(() => {
     if (highlightedIndex < 0) return;
     const el = document.getElementById(`${navId}-opt-${highlightedIndex}`);
     el?.scrollIntoView({ block: "nearest" });
   }, [highlightedIndex, navId]);
 
-  // Auto-focus the search input on open (desktop only).
-  useEffect(() => {
-    if (!open || isCompactViewport || isPointerCoarse) return;
-    const frame = window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [open, isCompactViewport, isPointerCoarse]);
-
-  const TriggerIcon = hasSelectedModel ? ProviderIcon : undefined;
+  const TriggerIcon =
+    hasSelectedModel || modelIsLoading ? ProviderIcon : undefined;
   const triggerTitleModelLabel = modelIsLoading
     ? "Loading models..."
     : selectedModelLoadFailed
@@ -749,11 +922,6 @@ export function ModelReasoningPicker({
     triggerReasoningLabel ? ` · ${triggerReasoningLabel} reasoning` : "",
     showSelectedFastMode ? " (Fast mode)" : "",
   ].join("");
-
-  // The trigger renders identically whether interactive or disabled — the only
-  // difference is the `disabled` button state and a dropped chevron — so fully
-  // read-only surfaces show the same model label in the same position as their
-  // editable counterpart.
   const trigger = (
     <Button
       ref={triggerRef}
@@ -767,51 +935,82 @@ export function ModelReasoningPicker({
       }
       aria-keyshortcuts={toggleShortcut?.ariaKeyshortcuts}
       disabled={disabled}
+      onKeyDown={handleReasoningArrowKeyDown}
       className={cn(
         OPTION_BASE_CLASS_NAME,
         OPTION_INTERACTIVE_CLASS_NAME,
         LIST_HOVER_TRANSITION,
         muted && OPTION_MUTED_CLASS_NAME,
+        muted && "font-normal",
         disabled && "cursor-default disabled:opacity-100",
         className,
       )}
     >
       <span className={OPTION_TRIGGER_CONTENT_CLASS_NAME} title={triggerTitle}>
-        {showSelectedFastMode ? (
+        {modelIsLoading ? (
+          <>
+            {TriggerIcon ? (
+              <TriggerIcon className="size-4 shrink-0" />
+            ) : (
+              <Icon
+                name="Spinner"
+                className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+                aria-hidden
+              />
+            )}
+            <span className="sr-only">Loading models</span>
+            <Skeleton
+              aria-hidden
+              data-model-loading-placeholder="trigger-model"
+              className="h-3 w-10 shrink-0 rounded-sm"
+            />
+            <Skeleton
+              aria-hidden
+              data-model-loading-placeholder="trigger-reasoning"
+              className="h-3 w-8 shrink-0 rounded-sm"
+            />
+          </>
+        ) : showSelectedFastMode ? (
           <Icon
             name="Zap"
             className="size-3.5 shrink-0 fill-current text-subtle-foreground"
           />
         ) : TriggerIcon ? (
-          <TriggerIcon className="size-3.5 shrink-0" />
+          <TriggerIcon className="size-4 shrink-0" />
         ) : null}
-        <span
-          className={cn(
-            "min-w-0 truncate",
-            modelIsLoading && "animate-shine whitespace-nowrap",
-            triggerModelValueIsDestructive && "text-destructive-text",
-          )}
-        >
-          {triggerModelBase}
-        </span>
-        {triggerModelTag ? (
-          <span className="shrink-0 text-subtle-foreground">
-            {triggerModelTag}
-          </span>
-        ) : null}
-        {triggerReasoningLabel ? (
-          <span
-            className="shrink-0 text-subtle-foreground"
-            data-promptbox-hide-compact=""
-          >
-            {triggerReasoningLabel}
-          </span>
-        ) : null}
+        {modelIsLoading ? null : (
+          <>
+            <span
+              className={cn(
+                "min-w-0 truncate",
+                triggerModelValueIsDestructive && "text-destructive-text",
+              )}
+            >
+              {triggerModelBase}
+            </span>
+            {triggerModelTag ? (
+              <span className="shrink-0 text-subtle-foreground">
+                {triggerModelTag}
+              </span>
+            ) : null}
+            {triggerReasoningLabel ? (
+              <span
+                className="shrink-0 text-subtle-foreground"
+                data-promptbox-hide-compact=""
+              >
+                {triggerReasoningLabel}
+              </span>
+            ) : null}
+          </>
+        )}
       </span>
       {disabled ? null : (
         <Icon
           name="ChevronDown"
-          className="size-3.5 shrink-0 text-muted-foreground"
+          className={cn(
+            "size-3.5 shrink-0",
+            muted ? "text-subtle-foreground/75" : "text-muted-foreground",
+          )}
         />
       )}
       <AppCommandShortcutHint
@@ -836,47 +1035,48 @@ export function ModelReasoningPicker({
     <Popover open={open} onOpenChange={setOpen} modal={modal}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
       <PopoverContent
-        align="start"
-        mobileTitle="Model"
+        align={align}
+        mobileTitle={handoffMode ? "Handoff to new thread" : "Model"}
+        mobileClassName={
+          handoffMode ? HANDOFF_DRAWER_TOP_CLASS_NAME : undefined
+        }
+        onKeyDown={handleReasoningArrowKeyDown}
+        onMobileContentAnimationEnd={handleMobileContentAnimationEnd}
+        autoFocusRef={showSearchInput ? searchInputRef : undefined}
         className={cn(
-          "flex flex-col p-0",
+          "flex min-h-0 flex-col p-0",
           MODEL_PICKER_MENU_WIDTH_CLASS_NAME,
-          "max-md:w-full max-md:min-w-0 max-md:max-w-none",
+          isCompactViewport
+            ? "overflow-y-hidden"
+            : "max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] overflow-hidden",
         )}
       >
-        <ResetBrowseStateOnUnmount onReset={resetBrowseState} />
-        {/* Provider icon tabs */}
+        <ResetBrowseStateOnContentUnmount onReset={resetBrowseState} />
+        {handoffMode ? <HandoffModeHeader onBack={exitHandoffMode} /> : null}
         {showProviderTabs ? (
-          <div
-            className={cn(
-              "flex items-center gap-0.5 border-b border-border px-2.5 pt-1",
-              isCompactViewport
-                ? "sticky top-0 z-10 bg-background"
-                : "bg-surface-recessed",
-            )}
-          >
+          <div className="flex shrink-0 items-center gap-0.5 border-b border-border bg-background px-2.5 pt-1">
             {providerOptions.map((provider) => {
               const TabIcon = provider.icon;
               const isActive = provider.value === activeProviderId;
+              const isHandoffSource =
+                handoffMode &&
+                handoff !== undefined &&
+                provider.value === handoff.sourceProviderId;
               return (
                 <button
                   key={provider.value}
                   type="button"
-                  title={provider.label}
+                  title={
+                    isHandoffSource
+                      ? `${provider.label} (current thread)`
+                      : provider.label
+                  }
+                  onMouseDown={(event) => event.preventDefault()}
                   onClick={() => {
-                    if (provider.value !== activeProviderId) {
-                      setPreviewProviderId(
-                        provider.value === selectedProviderId
-                          ? null
-                          : provider.value,
-                      );
-                      // The new tab lists a different provider's models, so drop
-                      // the query and highlight from the previous tab. (Committing
-                      // a provider closes the popover, where resetBrowseState
-                      // clears these anyway.)
-                      setSearchQuery("");
-                      setActiveIndex(-1);
+                    if (provider.value === activeProviderId) {
+                      return;
                     }
+                    handleProviderSelect(provider.value);
                   }}
                   className={cn(
                     "flex items-center justify-center border-b-2 focus-visible:outline-none",
@@ -919,189 +1119,223 @@ export function ModelReasoningPicker({
         ) : null}
 
         <MenuHoverProvider>
-          {/* Model list — keyed by the active provider so each provider mounts a
-            fresh subtree. Rows are keyed by model id, but reusing one subtree
-            across provider switches was observed to leave the previous
-            provider's rows on screen; remounting per provider guarantees the
-            list always matches the active tab. */}
-          <div
-            key={activeProviderId || "no-provider"}
-            role={showSearchInput ? "listbox" : undefined}
-            id={showSearchInput ? listboxId : undefined}
-            aria-label={showSearchInput ? "Models" : undefined}
-            className={cn(
-              "overflow-y-auto px-1 pb-1 pt-0",
-              !isCompactViewport &&
-                "max-h-[min(250px,var(--radix-popover-content-available-height,250px)-80px)]",
-            )}
-          >
-            {isShowingModelError ? null : (
-              <MenuSectionLabel>Model</MenuSectionLabel>
-            )}
-            {activeModelIsLoading ? (
-              <div
-                className={cn(
-                  "px-2 text-xs text-muted-foreground",
-                  isCompactViewport ? "py-2" : "py-[0.3125rem]",
-                )}
-              >
-                Loading models…
-              </div>
-            ) : hasActiveModelOptions ? (
-              <>
-                {navRows.map((row, index) => {
-                  const active = highlightedIndex === index;
-                  const domId = optionDomId(index);
-                  if (row.kind === "more-toggle") {
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div
+              ref={listRef}
+              key={activeProviderId || "no-provider"}
+              role={showSearchInput ? "listbox" : undefined}
+              id={showSearchInput ? listboxId : undefined}
+              aria-label={showSearchInput ? "Models" : undefined}
+              className={cn(
+                "min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 pb-1 pt-0",
+                !isCompactViewport && "max-h-64",
+              )}
+            >
+              {isShowingModelError ? null : (
+                <MenuSectionLabel>Model</MenuSectionLabel>
+              )}
+              {activeModelIsLoading ? (
+                <PickerLoadingRows
+                  label="Loading models"
+                  rowDataAttribute="data-model-loading-row"
+                />
+              ) : hasActiveModelOptions ? (
+                <>
+                  {navRows.map((row, index) => {
+                    const active = highlightedIndex === index;
+                    const domId = optionDomId(index);
+                    if (row.kind === "more-toggle") {
+                      return (
+                        <MoreModelsToggleRow
+                          key="more-toggle"
+                          id={domId}
+                          isActive={active}
+                          expanded={showMoreModels}
+                          onToggle={() =>
+                            setShowMoreModels((current) => !current)
+                          }
+                        />
+                      );
+                    }
+                    const option = row.option;
                     return (
-                      <MoreModelsToggleRow
-                        key="more-toggle"
+                      <MenuRowButton
+                        key={option.value}
                         id={domId}
+                        role={showSearchInput ? "option" : undefined}
                         isActive={active}
-                        expanded={showMoreModels}
-                        onToggle={() =>
-                          setShowMoreModels((current) => !current)
-                        }
+                        label={stripModelBrandPrefix(
+                          option.label,
+                          activeBrandPrefix,
+                        )}
+                        qualifier={option.routeProviderId}
+                        selected={!isPreviewing && option.value === modelValue}
+                        disabled={previewSelectionBlocked}
+                        onClick={() => handleModelSelect(option.value)}
                       />
                     );
-                  }
-                  const option = row.option;
-                  return (
-                    <MenuRowButton
-                      key={option.value}
-                      id={domId}
-                      role={showSearchInput ? "option" : undefined}
-                      isActive={active}
-                      // The menu always reflects the provider whose models it
-                      // lists (committed or previewed) — strip with
-                      // `activeProviderId`.
-                      label={stripModelBrandPrefix(
-                        option.label,
-                        activeProviderId,
+                  })}
+                  {!isCompactViewport &&
+                  !isSearching &&
+                  filteredMoreModelOptions.length > 0 ? (
+                    <MoreModelsSubmenu
+                      open={moreModelsOpen}
+                      onOpenChange={setMoreModelsOpen}
+                      openSub={openSub}
+                      activeBrandPrefix={activeBrandPrefix}
+                      isPreviewing={isPreviewing}
+                      modelValue={modelValue}
+                      options={filteredMoreModelOptions}
+                      onSelect={handleModelSelect}
+                    />
+                  ) : null}
+                  {isSearching && navRows.length === 0 ? (
+                    <div
+                      className={cn(
+                        "px-2 text-xs text-muted-foreground",
+                        isCompactViewport ? "py-2" : "py-[0.3125rem]",
                       )}
-                      selected={!isPreviewing && option.value === modelValue}
-                      onClick={() => handleModelSelect(option.value)}
+                    >
+                      No models match your search
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <div
+                  className={cn(
+                    "px-2 text-xs leading-relaxed text-muted-foreground",
+                    isCompactViewport ? "pb-3 pt-2" : "pb-2 pt-1.5",
+                  )}
+                  title={activeModelLoadErrorMessage ?? undefined}
+                >
+                  {activeModelLoadErrorMatches && activeModelLoadError ? (
+                    <ModelLoadErrorMessage
+                      error={activeModelLoadError}
+                      providerLabel={activeProviderLabel}
+                      {...(activeProvider?.installUrl === undefined
+                        ? {}
+                        : { installUrl: activeProvider.installUrl })}
                     />
-                  );
-                })}
-                {/* Desktop, not searching: the selected-only models live in a
-                    hover submenu that is excluded from keyboard nav. During a
-                    search they are flattened into `navRows` above so every match
-                    stays reachable from the keyboard. */}
-                {!isCompactViewport &&
-                !isSearching &&
-                filteredMoreModelOptions.length > 0 ? (
-                  <MoreModelsSubmenu
-                    open={moreModelsOpen}
-                    onOpenChange={setMoreModelsOpen}
-                    openSub={openSub}
-                    activeProviderId={activeProviderId}
-                    isPreviewing={isPreviewing}
-                    modelValue={modelValue}
-                    options={filteredMoreModelOptions}
-                    onSelect={handleModelSelect}
-                  />
-                ) : null}
-                {isSearching && navRows.length === 0 ? (
-                  <div
-                    className={cn(
-                      "px-2 text-xs text-muted-foreground",
-                      isCompactViewport ? "py-2" : "py-[0.3125rem]",
-                    )}
+                  ) : activeModelLoadFailed ? (
+                    activeModelFailureMessage
+                  ) : (
+                    "No models available"
+                  )}
+                </div>
+              )}
+            </div>
+
+            {showReasoningSection ? (
+              <>
+                <div className="shrink-0 border-t border-border" />
+                <div className="shrink-0 px-2 py-2.5">
+                  <MenuSectionLabel className="mb-2 px-1 py-0">
+                    Reasoning
+                  </MenuSectionLabel>
+                  <ToggleGroup
+                    type="single"
+                    aria-label="Reasoning"
+                    value={activeReasoningValue}
+                    onValueChange={(value) => {
+                      const option = activeReasoningOptions.find(
+                        (candidate) => candidate.value === value,
+                      );
+                      if (option) handleReasoningSelect(option.value);
+                    }}
+                    disabled={previewSelectionBlocked}
+                    className="flex gap-1"
                   >
-                    No models match your search
-                  </div>
-                ) : null}
+                    {activeReasoningOptions.map((option) => (
+                      <ToggleGroupItem
+                        key={option.value}
+                        value={option.value}
+                        aria-label={option.label}
+                        className={cn(
+                          "h-6 min-w-0 flex-auto shrink-0 whitespace-nowrap rounded-sm px-1 text-xs font-normal shadow-none hover:bg-state-hover hover:text-foreground data-[state=on]:bg-state-active data-[state=on]:text-foreground data-[state=on]:hover:bg-state-active",
+                          isCompactViewport && "h-9 text-sm",
+                          LIST_HOVER_TRANSITION,
+                        )}
+                      >
+                        {option.label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                </div>
               </>
-            ) : (
-              <div
-                className={cn(
-                  "px-2 text-xs leading-relaxed text-muted-foreground",
-                  isCompactViewport ? "pb-3 pt-2" : "pb-2 pt-1.5",
-                )}
-                title={activeModelLoadErrorMessage ?? undefined}
-              >
-                {activeModelLoadErrorMatches && activeModelLoadError ? (
-                  <ModelLoadErrorMessage
-                    error={activeModelLoadError}
-                    providerLabel={activeProviderLabel}
-                  />
-                ) : activeModelLoadFailed ? (
-                  activeModelFailureMessage
-                ) : (
-                  "No models available"
-                )}
-              </div>
-            )}
-          </div>
+            ) : null}
 
-          {/* Reasoning section — the committed model's levels, or (while
-            previewing) the previewed provider's default-model levels. Like the
-            model list, nothing is checked during preview until committed. */}
-          {showReasoningSection ? (
-            <>
-              <div className="border-t border-border" />
-              <div className="px-1 pb-1 pt-0">
-                <MenuSectionLabel>Reasoning</MenuSectionLabel>
-                {activeReasoningOptions.map((option) => (
-                  <MenuRowButton
-                    key={option.value}
-                    label={option.label}
-                    selected={!isPreviewing && option.value === reasoningValue}
-                    onClick={() => handleReasoningSelect(option.value)}
-                  />
-                ))}
-              </div>
-            </>
-          ) : null}
-
-          {/* Fast mode toggle */}
-          {effectiveShowFastModeToggle ? (
-            <>
-              <div className="border-t border-border" />
-              <div className="p-1">
-                <div className="flex items-center justify-between gap-3 rounded-sm px-2 py-[0.3125rem] text-xs">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <Icon
-                      name="Zap"
-                      className="size-4 fill-current text-muted-foreground"
+            {effectiveShowFastModeToggle ? (
+              <>
+                <div className="shrink-0 border-t border-border" />
+                <div className="shrink-0 p-1">
+                  <div className="flex items-center justify-between gap-3 rounded-sm px-2 py-[0.3125rem] text-xs">
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Icon
+                        name="Zap"
+                        className="size-4 fill-current text-muted-foreground"
+                      />
+                      <span>{fastModeText}</span>
+                    </span>
+                    <Switch
+                      checked={fastModeEnabled}
+                      onCheckedChange={onFastModeChange}
+                      aria-label={fastModeText}
+                      className={cn(LIST_HOVER_TRANSITION, "[&>span]:size-3.5")}
                     />
-                    <span>Fast mode</span>
-                  </span>
-                  <Switch
-                    checked={fastModeEnabled}
-                    onCheckedChange={onFastModeChange}
-                    aria-label="Fast mode"
-                    className={LIST_HOVER_TRANSITION}
+                  </div>
+                </div>
+              </>
+            ) : null}
+
+            {handoff !== undefined &&
+            !handoffMode &&
+            providerOptions.length > 0 ? (
+              <>
+                <div className="shrink-0 border-t border-border" />
+                <div className="shrink-0 p-1">
+                  <MenuActionButton
+                    label="Handoff to new thread"
+                    iconName="MessageSquarePlus"
+                    onClick={startHandoffMode}
                   />
                 </div>
-              </div>
-            </>
-          ) : null}
-
-          {footerAction ? (
-            <>
-              <div className="border-t border-border" />
-              <div className="p-1">
-                <MenuActionButton
-                  label={footerAction.label}
-                  iconName={footerAction.iconName ?? "MessageSquarePlus"}
-                  disabled={footerAction.disabled}
-                  title={footerAction.title}
-                  onClick={handleFooterActionClick}
-                />
-              </div>
-            </>
-          ) : null}
+              </>
+            ) : null}
+          </div>
         </MenuHoverProvider>
       </PopoverContent>
     </Popover>
   );
 }
 
-// Mirrors DropdownMenuLabel spacing/typography while staying sticky in the
-// scrollable model list.
-function MenuSectionLabel({ children }: { children: ReactNode }) {
+function HandoffModeHeader({ onBack }: { onBack: () => void }) {
+  return (
+    <div className="flex shrink-0 items-center gap-1 bg-background px-2 pb-1 pt-1.5">
+      <button
+        type="button"
+        aria-label="Exit handoff"
+        onClick={onBack}
+        className={cn(
+          "flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-state-hover hover:text-foreground",
+          LIST_HOVER_TRANSITION,
+        )}
+      >
+        <Icon name="X" className="size-3.5" aria-hidden />
+      </button>
+      <span className="min-w-0 truncate text-xs font-normal text-subtle-foreground">
+        Handoff to new thread
+      </span>
+    </div>
+  );
+}
+
+function MenuSectionLabel({
+  children,
+  className,
+}: {
+  children: ReactNode;
+  className?: string;
+}) {
   const isCompactViewport = useIsCompactViewport();
 
   return (
@@ -1109,6 +1343,7 @@ function MenuSectionLabel({ children }: { children: ReactNode }) {
       className={cn(
         "sticky top-0 z-10 bg-background px-2 text-xs font-medium text-muted-foreground",
         isCompactViewport ? "pb-1.5 pt-2" : "pb-[0.3125rem] pt-2",
+        className,
       )}
     >
       {children}
@@ -1121,20 +1356,13 @@ function MoreModelsToggleRow({
   onToggle,
   isActive,
   id,
-  onPointerEnter: callerPointerEnter,
-  onKeyDown: callerKeyDown,
 }: {
   expanded: boolean;
   onToggle: () => void;
   isActive?: boolean;
   id?: string;
-  onPointerEnter?: PointerEventHandler<HTMLButtonElement>;
-  onKeyDown?: KeyboardEventHandler<HTMLButtonElement>;
 }) {
-  const { hoverProps } = useMenuItemHover({
-    onPointerEnter: callerPointerEnter,
-    onKeyDown: callerKeyDown,
-  });
+  const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   return (
     <button
@@ -1164,7 +1392,7 @@ function MoreModelsSubmenu({
   open,
   onOpenChange,
   openSub,
-  activeProviderId,
+  activeBrandPrefix,
   isPreviewing,
   modelValue,
   options,
@@ -1173,10 +1401,10 @@ function MoreModelsSubmenu({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   openSub: () => void;
-  activeProviderId: string;
+  activeBrandPrefix: string | undefined;
   isPreviewing: boolean;
   modelValue: string;
-  options: readonly PickerOption<string>[];
+  options: readonly ModelPickerOption[];
   onSelect: (value: string) => void;
 }) {
   const { isLastHovered, hoverProps } = useMenuItemHover();
@@ -1188,11 +1416,6 @@ function MoreModelsSubmenu({
     }, 0);
   }, []);
 
-  // Close the moment the pointer moves to a sibling row — i.e. this trigger is
-  // no longer the menu's last-hovered item. No close-delay, so the trigger tile
-  // and the submenu clear at 0ms. While the pointer is inside the submenu the
-  // trigger stays the MAIN menu's last-hovered item (the submenu items have
-  // their own hover scope), so this does not fire and the submenu stays open.
   useEffect(() => {
     if (open && !isLastHovered) {
       onOpenChange(false);
@@ -1264,7 +1487,8 @@ function MoreModelsSubmenu({
           {options.map((option) => (
             <MenuRowButton
               key={option.value}
-              label={stripModelBrandPrefix(option.label, activeProviderId)}
+              label={stripModelBrandPrefix(option.label, activeBrandPrefix)}
+              qualifier={option.routeProviderId}
               selected={!isPreviewing && option.value === modelValue}
               onClick={() => onSelect(option.value)}
             />
@@ -1275,39 +1499,35 @@ function MoreModelsSubmenu({
   );
 }
 
-// Renders nothing; exists only to fire `onReset` when it unmounts. Mounted
-// inside PopoverContent, so its unmount coincides with the popover fully
-// closing (after the exit animation), which is when the browse state should
-// reset — not during the visible close. Kept stable via a ref so a re-render
-// never triggers a spurious reset.
-function ResetBrowseStateOnUnmount({ onReset }: { onReset: () => void }) {
+function ResetBrowseStateOnContentUnmount({
+  onReset,
+}: {
+  onReset: () => void;
+}) {
   useEffect(() => onReset, [onReset]);
   return null;
 }
 
 function MenuRowButton({
   label,
+  qualifier,
   selected,
+  disabled = false,
   onClick,
   isActive,
   id,
   role,
-  onPointerEnter: callerPointerEnter,
-  onKeyDown: callerKeyDown,
 }: {
   label: string;
+  qualifier?: string;
   selected: boolean;
+  disabled?: boolean;
   onClick: () => void;
   isActive?: boolean;
   id?: string;
   role?: React.AriaRole;
-  onPointerEnter?: PointerEventHandler<HTMLButtonElement>;
-  onKeyDown?: KeyboardEventHandler<HTMLButtonElement>;
 }) {
-  const { hoverProps } = useMenuItemHover({
-    onPointerEnter: callerPointerEnter,
-    onKeyDown: callerKeyDown,
-  });
+  const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   const { base, tag } = splitModelLabelTag(label);
   return (
@@ -1315,9 +1535,7 @@ function MenuRowButton({
       type="button"
       id={id}
       role={role}
-      // In the searchable listbox the active row is the combobox's
-      // aria-activedescendant, so it carries aria-selected; reasoning/submenu
-      // rows keep default button semantics.
+      disabled={disabled}
       aria-selected={role === "option" ? Boolean(isActive) : undefined}
       onClick={onClick}
       className={cn(
@@ -1325,14 +1543,21 @@ function MenuRowButton({
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
         isActive && "bg-state-active",
+        disabled && "cursor-not-allowed opacity-60",
         isCompactViewport ? "py-2" : "py-[0.3125rem]",
       )}
       {...hoverProps}
     >
-      <span className="truncate" title={label}>
+      <span
+        className="truncate"
+        title={qualifier ? `${label} · ${qualifier}` : label}
+      >
         {base}
         {tag ? (
           <span className="ml-1.5 text-subtle-foreground">{tag}</span>
+        ) : null}
+        {qualifier ? (
+          <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}
       </span>
       <span className="flex shrink-0 items-center gap-1.5">
@@ -1340,6 +1565,7 @@ function MenuRowButton({
           name="Check"
           className={cn(
             COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+            "text-subtle-foreground",
             selected ? "opacity-100" : "opacity-0",
           )}
         />
@@ -1351,14 +1577,10 @@ function MenuRowButton({
 function MenuActionButton({
   label,
   iconName,
-  disabled,
-  title,
   onClick,
 }: {
   label: string;
   iconName: IconName;
-  disabled?: boolean;
-  title?: string;
   onClick: () => void;
 }) {
   const { hoverProps } = useMenuItemHover();
@@ -1366,11 +1588,9 @@ function MenuActionButton({
   return (
     <button
       type="button"
-      disabled={disabled}
-      title={title}
       onClick={onClick}
       className={cn(
-        "relative flex w-full cursor-default select-none items-center gap-2 rounded-sm px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground disabled:pointer-events-none disabled:opacity-50",
+        "relative flex w-full cursor-default select-none items-center gap-2 rounded-sm px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
         isCompactViewport ? "py-2" : "py-[0.3125rem]",
@@ -1387,9 +1607,7 @@ interface ModelSearchInputProps {
   query: string;
   onQueryChange: (query: string) => void;
   onKeyDown: KeyboardEventHandler<HTMLInputElement>;
-  /** Id of the listbox this combobox controls (for `aria-controls`). */
   listboxId: string;
-  /** Id of the virtually-focused option, or undefined when none is active. */
   activeOptionId: string | undefined;
 }
 
@@ -1406,9 +1624,6 @@ function ModelSearchInput({
       <div className="relative">
         <Icon
           name="Search"
-          // size-4 + left-1.5 puts this icon at the same x (12px from the
-          // popover edge, center 20px) as the Fast mode "Zap" icon below, so the
-          // two leading icons line up vertically.
           className="pointer-events-none absolute left-1.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
         />
         <Input
@@ -1423,7 +1638,7 @@ function ModelSearchInput({
           aria-controls={listboxId}
           aria-autocomplete="list"
           aria-activedescendant={activeOptionId}
-          className="h-7 border-0 bg-transparent pl-8 pr-2 text-xs shadow-none focus-visible:ring-0"
+          className="h-7 border-0 bg-transparent pl-8 pr-2 text-xs text-foreground placeholder:text-subtle-foreground shadow-none focus-visible:ring-0"
         />
       </div>
     </div>

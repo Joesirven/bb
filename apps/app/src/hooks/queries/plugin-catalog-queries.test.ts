@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   applyPluginUpdate,
   checkPluginUpdates,
-  fetchPluginCatalogStatus,
   installCatalogPlugin,
   installPlugin,
   searchPluginCatalog,
@@ -14,18 +13,6 @@ function fetchReturning(body: unknown, status = 200): typeof fetch {
       status,
       headers: { "content-type": "application/json" },
     });
-}
-
-function receiverSensitiveFetch(body: unknown): typeof fetch {
-  return function (this: typeof globalThis) {
-    if (this !== globalThis) throw new TypeError("Illegal invocation");
-    return Promise.resolve(
-      new Response(JSON.stringify(body), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-    );
-  } as typeof fetch;
 }
 
 function recordingFetch(body: unknown, status = 200) {
@@ -130,25 +117,8 @@ describe("plugin installs", () => {
 });
 
 describe("plugin catalog queries", () => {
-  it("binds browser fetch and parses the status count", async () => {
-    const status = await fetchPluginCatalogStatus(
-      receiverSensitiveFetch({
-        catalog: {
-          pluginCount: 13,
-          includedPluginCount: 8,
-          optionalPluginCount: 5,
-        },
-      }),
-    );
-    expect(status).toEqual({
-      pluginCount: 13,
-      includedPluginCount: 8,
-      optionalPluginCount: 5,
-    });
-  });
-
-  it("preserves canonical plugin identity without source-catalog fields", async () => {
-    const entries = await searchPluginCatalog(
+  it("preserves the catalog data and an absent category", async () => {
+    const data = await searchPluginCatalog(
       fetchReturning({
         results: [
           {
@@ -157,30 +127,69 @@ describe("plugin catalog queries", () => {
             displayName: "Todoist",
             description: "Personal task capture",
             icon: "CheckList",
-            category: "Project management",
+            iconUrl: null,
             source: "npm:@bb-plugins/todoist",
+            marketplace: "acme-plugins",
+            marketplaceDisplayName: "Acme Plugins",
+            publisherKey: "acme-plugins",
+            publisherLabel: "Acme Plugins",
+            official: false,
+            author: { name: "Acme", url: "https://acme.dev" },
+            overview: "# Todoist\n\nLong-form text.\n",
             installed: false,
             compatible: false,
             incompatibleReason: "requires bb >= 0.15",
           },
         ],
+        collections: [
+          {
+            id: "new-and-notable",
+            displayName: "New & notable",
+            pluginIds: ["todoist"],
+          },
+        ],
       }),
       "todo",
     );
-    expect(entries).toEqual([
-      {
-        entryId: "todoist",
-        pluginId: "todoist",
-        displayName: "Todoist",
-        description: "Personal task capture",
-        icon: "CheckList",
-        category: "Project management",
-        source: "npm:@bb-plugins/todoist",
-        installed: false,
-        compatible: false,
-        incompatibleReason: "requires bb >= 0.15",
-      },
-    ]);
+    expect(data).toEqual({
+      entries: [
+        {
+          entryId: "todoist",
+          pluginId: "todoist",
+          displayName: "Todoist",
+          description: "Personal task capture",
+          icon: "CheckList",
+          iconUrl: null,
+          iconTinted: false,
+          screenshots: [],
+          overview: "# Todoist\n\nLong-form text.\n",
+          collections: [],
+          source: "npm:@bb-plugins/todoist",
+          repositoryUrl: null,
+          marketplace: "acme-plugins",
+          marketplaceDisplayName: "Acme Plugins",
+          publisherKey: "acme-plugins",
+          publisherLabel: "Acme Plugins",
+          official: false,
+          author: {
+            name: "Acme",
+            github: null,
+            url: "https://acme.dev",
+          },
+          installed: false,
+          installs: null,
+          compatible: false,
+          incompatibleReason: "requires bb >= 0.15",
+        },
+      ],
+      collections: [
+        {
+          id: "new-and-notable",
+          displayName: "New & notable",
+          pluginIds: ["todoist"],
+        },
+      ],
+    });
   });
 
   it("throws instead of replacing cached search data with an empty result", async () => {

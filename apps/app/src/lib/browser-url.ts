@@ -1,5 +1,4 @@
-// Address-bar / new-tab search input parsing for the browser surface. Pure and
-// dependency-free so the URL-vs-search heuristic can be unit tested directly.
+import { isLoopbackHostname } from "./loopback-hostname";
 
 const SEARCH_ENGINE_URL = "https://www.google.com/search";
 const HTTP_SCHEME_PATTERN = /^https?:\/\//i;
@@ -73,18 +72,8 @@ function parseIpv4Octets(host: string): number[] | null {
   return octets;
 }
 
-function isIpv4LoopbackHost(host: string): boolean {
-  const octets = parseIpv4Octets(host);
-  return octets !== null && octets[0] === 127;
-}
-
 function isBareLoopbackHost(host: string): boolean {
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host === "::1" ||
-    isIpv4LoopbackHost(host)
-  );
+  return isLoopbackHostname(host);
 }
 
 function isBlockedIpv4Host(host: string): boolean {
@@ -114,7 +103,7 @@ function isBlockedBareHost(host: string): boolean {
 function isPublicBareHost(host: string): boolean {
   const ipv4 = parseIpv4Octets(host);
   if (ipv4 !== null) {
-    return !isIpv4LoopbackHost(host) && !isBlockedIpv4Host(host);
+    return !isLoopbackHostname(host) && !isBlockedIpv4Host(host);
   }
 
   return (
@@ -122,20 +111,6 @@ function isPublicBareHost(host: string): boolean {
     !isBlockedBareHost(host) &&
     DOTTED_HOSTNAME_PATTERN.test(host)
   );
-}
-
-/**
- * Whether the trimmed input should be treated as a URL to navigate to (vs. a
- * search query). Only an explicit `http(s)://` scheme, recognized bare
- * loopback host, or public bare host counts — anything with whitespace,
- * unsupported schemes, or private/local bare hosts is treated as a search.
- */
-export function looksLikeUrl(input: string): boolean {
-  const trimmed = input.trim();
-  if (trimmed.length === 0 || WHITESPACE_PATTERN.test(trimmed)) {
-    return false;
-  }
-  return normalizeUrl(trimmed) !== null;
 }
 
 function buildSearchUrl(query: string): string {
@@ -175,11 +150,6 @@ function normalizeUrl(input: string): string | null {
   return null;
 }
 
-/**
- * Resolve an address-bar input to a navigable `http(s)` URL, or a default
- * search-engine query URL when it does not look like a URL. Returns `null` for
- * blank input (nothing to navigate to).
- */
 export function resolveBrowserAddressInput(rawInput: string): string | null {
   const input = rawInput.trim();
   if (input.length === 0) {
@@ -188,8 +158,7 @@ export function resolveBrowserAddressInput(rawInput: string): string | null {
   return normalizeUrl(input) ?? buildSearchUrl(input);
 }
 
-/** Security posture of a loaded URL, for the address-bar indicator. */
-export type BrowserUrlSecurity = "secure" | "insecure" | "none";
+type BrowserUrlSecurity = "secure" | "insecure" | "none";
 
 export function getBrowserUrlSecurity(url: string): BrowserUrlSecurity {
   if (url.length === 0) {
@@ -209,7 +178,6 @@ export function getBrowserUrlSecurity(url: string): BrowserUrlSecurity {
   return "none";
 }
 
-/** A compact label for a URL — the hostname when parseable, else the raw URL. */
 export function getBrowserUrlHost(url: string): string {
   if (url.length === 0) {
     return "";

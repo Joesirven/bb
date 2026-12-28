@@ -37,7 +37,7 @@ const USER_ROW = {
   senderThreadId: null,
   systemMessageKind: "unlabeled",
   systemMessageSubject: null,
-  turnRequest: { kind: "message", status: "accepted" },
+  turnRequest: { isGrouped: false, kind: "message", status: "accepted" },
 } satisfies TimelineRow;
 
 function makeTimelineResponse(
@@ -45,6 +45,8 @@ function makeTimelineResponse(
 ): ThreadTimelineResponse {
   return {
     rows,
+    contextBoundarySeq: null,
+    completedTurnDisplay: "collapse",
     activePromptMode: null,
     activeThinking: null,
     activeWorkflows: [],
@@ -103,6 +105,8 @@ describe("timeline response helpers", () => {
         workKind: "delegation",
         callId: "call_test",
         toolName: "spawnAgent",
+        childRef: null,
+        background: false,
         subagentType: null,
         description: null,
         output: "",

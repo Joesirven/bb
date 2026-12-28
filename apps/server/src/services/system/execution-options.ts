@@ -5,60 +5,65 @@ import type {
   SystemExecutionOptionsResponse,
   SystemProvidersQuery,
 } from "@bb/server-contract";
-import {
-  buildAcpProviderInfo,
-  listBuiltInAgentProviderInfos,
-  listClaudeCodeFallbackModels,
-} from "@bb/agent-providers";
-import {
-  formatCustomAcpAgentProviderId,
-  type CustomAcpAgent,
-  type CustomProviderModel,
-} from "@bb/config/bb-app-managed-config";
+import { type CustomProviderModel } from "@bb/config/bb-app-managed-config";
 import {
   reasoningEffortsForLevels,
   type AvailableModel,
   type ProviderInfo,
 } from "@bb/domain";
-import { normalizeHostDaemonAcpLaunchSpec } from "@bb/host-daemon-contract";
+import { getAppSettings } from "@bb/db";
 import type { LoggedWorkSessionDeps } from "../../types.js";
-import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
 import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
+import {
+  requireConnectedHostSession,
+  requireEnvironment,
+} from "../lib/entity-lookup.js";
+import { expectedFallbackErrorLogFields } from "../lib/error-log-fields.js";
+import { isSuspendedHostUnavailableError } from "../lib/lifecycle-api-errors.js";
+import {
+  createProviderListingBudget,
+  type ProviderListingBudget,
+} from "../providers/native-roots.js";
+import {
+  toProviderModelCatalogFailureCode,
+  type ProviderModelCatalogAccess,
+} from "../providers/provider-model-catalog-store.js";
+import type {
+  ProviderHealthCacheKey,
+  ProviderRegistryService,
+} from "../providers/provider-registry.js";
 import { getSupportedReasoningLevelsForProvider } from "../threads/thread-reasoning-policy.js";
 import { resolveSystemLookupHostId } from "./host-lookup.js";
-import {
-  buildKnownAcpProviderInfo,
-  findKnownAcpAgentForProviderId,
-  listKnownAcpAgentExecutableQueries,
-  type KnownAcpAgent,
-} from "./known-acp-agents.js";
+import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
+import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
-export type SystemExecutionOptionsRequest = SystemExecutionOptionsQuery;
+type SystemExecutionOptionsRequest = SystemExecutionOptionsQuery;
 
 interface BuildModelLoadErrorArgs {
   error: ApiError;
   provider: ProviderInfo;
 }
 
-export interface ResolveSystemProviderModelsArgs {
+interface ResolveSystemProviderModelsArgs {
+  cwd?: string;
   hostId: string;
   providerId: string;
-}
-
-interface ExpectedFallbackErrorLogFields {
-  errorCode: string;
-  errorDetails?: unknown;
-  errorMessage: string;
-  errorRetryable?: boolean;
-  errorStatus: number;
 }
 
 type ModelListResult = Pick<
   SystemExecutionOptionsResponse,
   "modelLoadError" | "models" | "selectedOnlyModels"
 >;
+
+function unavailableProviderModelResult(providerId: string): ModelListResult {
+  return {
+    models: [],
+    selectedOnlyModels: [],
+    modelLoadError: { providerId, code: "provider_unavailable" },
+  };
+}
 
 interface AppendCustomModelsArgs {
   customModels: CustomProviderModel[];
@@ -72,53 +77,52 @@ type AppendCustomModelsResult = Pick<
   "models" | "selectedOnlyModels"
 >;
 
-type ListSystemProviderInfosRequest = SystemProvidersQuery;
+type ProviderCapabilityFilter =
+  | NonNullable<SystemProvidersQuery["capability"]>
+  | "installation";
+type ListSystemProviderInfosRequest = Omit<
+  SystemProvidersQuery,
+  "capability"
+> & {
+  capability?: ProviderCapabilityFilter;
+};
 
-interface ListSystemProviderInfosResult {
+interface ResolveSystemProviderInfosPlanResult {
   hostId: string | null;
   hostLookupError: ApiError | null;
-  providers: ProviderInfo[];
-}
-
-interface ResolveSystemProviderInfosPlanResult extends Omit<
-  ListSystemProviderInfosResult,
-  "providers"
-> {
   providersPromise: Promise<ProviderInfo[]>;
 }
 
-function buildCustomAcpProviderInfo(agent: CustomAcpAgent): ProviderInfo {
-  const providerId = formatCustomAcpAgentProviderId(agent.id);
-  return buildAcpProviderInfo({
-    id: providerId,
-    displayName: agent.displayName,
-    logoUrl:
-      agent.logo === undefined
-        ? null
-        : `/api/v1/system/providers/${encodeURIComponent(providerId)}/logo`,
-  });
+function providerMatchesCapability(
+  provider: ProviderInfo,
+  capability: ProviderCapabilityFilter | undefined,
+): boolean {
+  switch (capability) {
+    case "installation":
+      return provider.maintenance.installation;
+    case "usage":
+      return provider.maintenance.usage;
+    case undefined:
+      return true;
+  }
 }
 
 function listConfiguredSystemProviderInfos(
-  customAcpAgents: CustomAcpAgent[],
-  installedKnownAcpAgents: readonly KnownAcpAgent[],
+  deps: Pick<LoggedWorkSessionDeps, "providerRegistry">,
+  capability?: ProviderCapabilityFilter,
 ): ProviderInfo[] {
-  const providers = [
-    ...listBuiltInAgentProviderInfos(),
-    ...customAcpAgents.map(buildCustomAcpProviderInfo),
-  ];
-  const seenProviderIds = new Set(providers.map((provider) => provider.id));
-  for (const agent of installedKnownAcpAgents) {
-    if (seenProviderIds.has(agent.id)) {
-      continue;
-    }
-    seenProviderIds.add(agent.id);
-    providers.push(buildKnownAcpProviderInfo(agent));
-  }
-  return providers;
+  return deps.providerRegistry
+    .list()
+    .filter(
+      (entry) =>
+        entry.visibility === "always" &&
+        providerMatchesCapability(entry.info, capability),
+    )
+    .map((entry) => entry.info);
 }
 
-function includeRequestedKnownAcpProvider(
+function includeRequestedRegisteredProvider(
+  deps: Pick<LoggedWorkSessionDeps, "providerRegistry">,
   providers: ProviderInfo[],
   providerId: string | undefined,
 ): ProviderInfo[] {
@@ -128,92 +132,107 @@ function includeRequestedKnownAcpProvider(
   ) {
     return providers;
   }
-  const knownAgent = findKnownAcpAgentForProviderId(providerId);
-  return knownAgent === undefined
-    ? providers
-    : [...providers, buildKnownAcpProviderInfo(knownAgent)];
+  const registration = deps.providerRegistry.get(providerId);
+  return registration === null ? providers : [...providers, registration.info];
 }
 
-function canOmitKnownAcpAgentsForError(error: unknown): error is ApiError {
+function canOmitProviderDiscoveryForError(error: unknown): error is ApiError {
   return (
     error instanceof ApiError && (error.status === 502 || error.status === 504)
   );
 }
 
-function expectedFallbackErrorLogFields(
-  error: ApiError,
-): ExpectedFallbackErrorLogFields {
-  const fields: ExpectedFallbackErrorLogFields = {
-    errorCode: error.body.code,
-    errorMessage: error.body.message,
-    errorStatus: error.status,
-  };
-  if (error.body.details !== undefined) {
-    fields.errorDetails = error.body.details;
-  }
-  if (error.body.retryable !== undefined) {
-    fields.errorRetryable = error.body.retryable;
-  }
-  return fields;
-}
-
-async function listInstalledKnownAcpAgents(
+async function listInstalledPluginProviderInfos(
   deps: LoggedWorkSessionDeps,
   hostId: string,
-): Promise<KnownAcpAgent[]> {
-  const customProviderIds = new Set(
-    deps.config.customAcpAgents.map((agent) =>
-      formatCustomAcpAgentProviderId(agent.id),
-    ),
-  );
-  const knownAgents = listKnownAcpAgentExecutableQueries().filter(
-    (agent) => !customProviderIds.has(agent.id),
-  );
-  if (knownAgents.length === 0) {
-    return [];
-  }
-
-  try {
-    const status = await callHostRetryableOnlineRpc(deps, {
-      hostId,
-      timeoutMs: COMMAND_TIMEOUT_MS,
-      command: {
-        type: "known_acp_agents.status",
-        agents: knownAgents,
-      },
-    });
-    const installedAgentIds = new Set(
-      status.agents.filter((agent) => agent.installed).map((agent) => agent.id),
-    );
-    return knownAgents
-      .map((query) => findKnownAcpAgentForProviderId(query.id))
-      .filter(
-        (agent): agent is KnownAcpAgent =>
-          agent !== undefined && installedAgentIds.has(agent.id),
-      );
-  } catch (error) {
-    if (!canOmitKnownAcpAgentsForError(error)) {
-      throw error;
-    }
-    deps.logger.warn(
-      {
-        ...expectedFallbackErrorLogFields(error),
-        hostId,
-      },
-      "Failed to resolve known ACP agent status",
-    );
-    return [];
-  }
-}
-
-async function listSystemProviderInfosForHost(
-  deps: LoggedWorkSessionDeps,
-  hostId: string,
+  capability?: ProviderCapabilityFilter,
 ): Promise<ProviderInfo[]> {
-  return listConfiguredSystemProviderInfos(
-    deps.config.customAcpAgents,
-    await listInstalledKnownAcpAgents(deps, hostId),
+  const registrations = deps.providerRegistry
+    .list()
+    .filter(
+      (registration) =>
+        registration.visibility === "installed" &&
+        providerMatchesCapability(registration.info, capability),
+    );
+  const budget = createProviderListingBudget();
+  const results = await mapProviderMaintenanceRequests(
+    registrations,
+    async (registration) => {
+      const bridgeLaunch = resolveBridgeLaunchForProviderId(
+        deps,
+        registration.info.id,
+      );
+      if (bridgeLaunch === null) return null;
+      const cacheKey: ProviderHealthCacheKey = {
+        hostId,
+        providerId: registration.info.id,
+      };
+      const probe = async (probeBudget: ProviderListingBudget) => {
+        const result = await callHostRetryableOnlineRpc(deps, {
+          hostId,
+          timeoutMs: probeBudget.remainingMs(),
+          command: {
+            type: "provider.health",
+            providerId: registration.info.id,
+            bridgeLaunch,
+          },
+        });
+        return result.supported && result.health.status !== "not_installed";
+      };
+      const cached = deps.providerRegistry.lookupInstalled(cacheKey);
+      try {
+        const installed = cached ?? probe(budget);
+        if (cached === undefined) {
+          deps.providerRegistry.rememberInstalled(cacheKey, installed);
+        } else {
+          void deps.providerRegistry.revalidateInstalled(cacheKey, () =>
+            probe(createProviderListingBudget()),
+          );
+        }
+        return (await installed) ? registration.info : null;
+      } catch (error) {
+        deps.providerRegistry.forgetInstalledKey(cacheKey);
+        if (!canOmitProviderDiscoveryForError(error)) {
+          throw error;
+        }
+        if (!isSuspendedHostUnavailableError(error)) {
+          deps.logger.warn(
+            {
+              ...expectedFallbackErrorLogFields(error),
+              hostId,
+              providerId: registration.info.id,
+            },
+            "Failed to resolve installed-only provider status",
+          );
+        }
+        return null;
+      }
+    },
   );
+  return results.filter(
+    (provider): provider is ProviderInfo => provider !== null,
+  );
+}
+
+export async function listSystemProviderInfosForHost(
+  deps: LoggedWorkSessionDeps,
+  hostId: string,
+  capability?: ProviderCapabilityFilter,
+): Promise<ProviderInfo[]> {
+  const configured = listConfiguredSystemProviderInfos(deps, capability);
+  const installed = await listInstalledPluginProviderInfos(
+    deps,
+    hostId,
+    capability,
+  );
+  const visibleIds = new Set([
+    ...configured.map((provider) => provider.id),
+    ...installed.map((provider) => provider.id),
+  ]);
+  return deps.providerRegistry
+    .list()
+    .filter((registration) => visibleIds.has(registration.info.id))
+    .map((registration) => registration.info);
 }
 
 function resolveSystemProviderInfosPlan(
@@ -222,78 +241,54 @@ function resolveSystemProviderInfosPlan(
 ): ResolveSystemProviderInfosPlanResult {
   try {
     const hostId = resolveSystemLookupHostId(deps, query);
+    requireConnectedHostSession(deps, hostId);
     return {
       hostId,
       hostLookupError: null,
-      providersPromise: listSystemProviderInfosForHost(deps, hostId),
+      providersPromise: listSystemProviderInfosForHost(
+        deps,
+        hostId,
+        query.capability,
+      ),
     };
   } catch (error) {
-    if (!canOmitKnownAcpAgentsForError(error)) {
+    if (!canOmitProviderDiscoveryForError(error)) {
       throw error;
     }
-    deps.logger.warn(
-      expectedFallbackErrorLogFields(error),
-      "Failed to resolve host for known ACP agent status",
-    );
+    if (!isSuspendedHostUnavailableError(error)) {
+      deps.logger.warn(
+        expectedFallbackErrorLogFields(error),
+        "Failed to resolve host for provider discovery",
+      );
+    }
     return {
       hostId: null,
       hostLookupError: error,
       providersPromise: Promise.resolve(
-        listConfiguredSystemProviderInfos(deps.config.customAcpAgents, []),
+        listConfiguredSystemProviderInfos(deps, query.capability),
       ),
     };
   }
-}
-
-async function resolveSystemProviderInfos(
-  deps: LoggedWorkSessionDeps,
-  query: ListSystemProviderInfosRequest = {},
-): Promise<ListSystemProviderInfosResult> {
-  const { hostId, hostLookupError, providersPromise } =
-    resolveSystemProviderInfosPlan(deps, query);
-  return {
-    hostId,
-    hostLookupError,
-    providers: await providersPromise,
-  };
 }
 
 export async function listSystemProviderInfos(
   deps: LoggedWorkSessionDeps,
   query: ListSystemProviderInfosRequest = {},
 ): Promise<ProviderInfo[]> {
-  return (await resolveSystemProviderInfos(deps, query)).providers;
+  await deps.providerRegistry.whenRegistrationsSettled();
+  return await resolveSystemProviderInfosPlan(deps, query).providersPromise;
 }
 
-function findCustomAcpAgentForProviderId(
-  customAcpAgents: CustomAcpAgent[],
-  providerId: string,
-): CustomAcpAgent | undefined {
-  return customAcpAgents.find(
-    (agent) => formatCustomAcpAgentProviderId(agent.id) === providerId,
-  );
-}
-
-/**
- * Load one provider's model catalog on an already-resolved host. Unlike the
- * full execution-options response, this does not probe for other installed ACP
- * agents, so thread creation can resolve an omitted model with one targeted
- * daemon request.
- */
 export async function resolveSystemProviderModels(
   deps: LoggedWorkSessionDeps,
   args: ResolveSystemProviderModelsArgs,
 ): Promise<ModelListResult> {
-  const configuredProvider = listConfiguredSystemProviderInfos(
-    deps.config.customAcpAgents,
-    [],
-  ).find((provider) => provider.id === args.providerId);
-  const knownAcpAgent = findKnownAcpAgentForProviderId(args.providerId);
-  const provider =
-    configuredProvider ??
-    (knownAcpAgent === undefined
-      ? undefined
-      : buildKnownAcpProviderInfo(knownAcpAgent));
+  await deps.providerRegistry.whenProviderRegistered(args.providerId);
+  const provider = includeRequestedRegisteredProvider(
+    deps,
+    listConfiguredSystemProviderInfos(deps),
+    args.providerId,
+  ).find((entry) => entry.id === args.providerId);
   if (provider === undefined) {
     throw new ApiError(
       400,
@@ -303,15 +298,20 @@ export async function resolveSystemProviderModels(
   }
 
   const result = await loadSystemProviderModels(deps, {
+    cwd: args.cwd ?? null,
     hostId: args.hostId,
     provider,
+    access: { kind: "validation", requiredModel: null },
   });
-  const { models, selectedOnlyModels } = appendCustomModels({
-    customModels: deps.config.customModels,
-    models: result.models,
-    providerId: provider.id,
-    selectedOnlyModels: result.selectedOnlyModels,
-  });
+  const { models, selectedOnlyModels } = appendCustomModels(
+    deps.providerRegistry,
+    {
+      customModels: deps.config.customModels,
+      models: result.models,
+      providerId: provider.id,
+      selectedOnlyModels: result.selectedOnlyModels,
+    },
+  );
   return {
     models,
     selectedOnlyModels,
@@ -319,38 +319,41 @@ export async function resolveSystemProviderModels(
   };
 }
 
-function buildCustomModel(customModel: CustomProviderModel): AvailableModel {
+function listVisibleCustomModels(
+  deps: Pick<LoggedWorkSessionDeps, "config" | "db">,
+): CustomProviderModel[] {
+  if (deps.config.customModels.length === 0) {
+    return deps.config.customModels;
+  }
+  return getAppSettings(deps.db).streamerMode ? [] : deps.config.customModels;
+}
+
+function buildCustomModel(
+  registry: ProviderRegistryService,
+  customModel: CustomProviderModel,
+): AvailableModel {
   return {
     id: customModel.model,
     model: customModel.model,
     displayName: customModel.displayName ?? customModel.model,
     description: "Custom model from config.json",
-    // Custom models advertise the provider's full reasoning ladder: per-model
-    // support is unknowable server-side and the picker reconciles the user's
-    // choice per model (see reconcileReasoningLevel in @bb/domain). The
-    // ladder comes from the same per-provider policy table that validates
-    // reasoning overrides, so the picker and validation cannot drift apart.
     supportedReasoningEfforts: reasoningEffortsForLevels(
-      getSupportedReasoningLevelsForProvider(customModel.providerId),
+      getSupportedReasoningLevelsForProvider(registry, customModel.providerId),
     ),
     defaultReasoningEffort: "medium",
     isDefault: false,
   };
 }
 
-// Appends the user's configured custom models for the provider to the
-// provider-reported catalog. Catalog metadata wins on model-id collision so
-// the picker never shows duplicate or conflicting rows: active entries are
-// kept as-is, and selected-only entries (retired/pinned models the catalog
-// describes accurately but no longer offers) are promoted into the active
-// list instead of being shadowed by a synthesized entry. This also runs when
-// the provider model list failed to load so custom models stay selectable.
-export function appendCustomModels({
-  customModels,
-  models,
-  providerId,
-  selectedOnlyModels,
-}: AppendCustomModelsArgs): AppendCustomModelsResult {
+export function appendCustomModels(
+  registry: ProviderRegistryService,
+  {
+    customModels,
+    models,
+    providerId,
+    selectedOnlyModels,
+  }: AppendCustomModelsArgs,
+): AppendCustomModelsResult {
   const providerCustomModels = customModels.filter(
     (customModel) => customModel.providerId === providerId,
   );
@@ -375,7 +378,7 @@ export function appendCustomModels({
       appendedModels.push(selectedOnlyMatch);
       continue;
     }
-    appendedModels.push(buildCustomModel(customModel));
+    appendedModels.push(buildCustomModel(registry, customModel));
   }
 
   return {
@@ -389,22 +392,54 @@ export function appendCustomModels({
   };
 }
 
-export async function resolveSystemExecutionOptions(
+export function resolveSystemExecutionOptions(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsRequest,
 ): Promise<SystemExecutionOptionsResponse> {
+  return resolveExecutionOptions(deps, query, { kind: "picker" });
+}
+
+export function resolveSystemExecutionOptionsForValidation(
+  deps: LoggedWorkSessionDeps,
+  query: SystemExecutionOptionsRequest,
+  requiredModel: string | null,
+): Promise<SystemExecutionOptionsResponse> {
+  return resolveExecutionOptions(deps, query, {
+    kind: "validation",
+    requiredModel,
+  });
+}
+
+async function resolveExecutionOptions(
+  deps: LoggedWorkSessionDeps,
+  query: SystemExecutionOptionsRequest,
+  access: ProviderModelCatalogAccess,
+): Promise<SystemExecutionOptionsResponse> {
+  if (query.providerId === undefined) {
+    await deps.providerRegistry.whenRegistrationsSettled();
+  } else {
+    await deps.providerRegistry.whenProviderRegistered(query.providerId);
+  }
+  const cwd =
+    query.environmentId === undefined
+      ? undefined
+      : (requireEnvironment(deps.db, query.environmentId).path ?? undefined);
   const { hostId, hostLookupError, providersPromise } =
     resolveSystemProviderInfosPlan(deps, query);
   const configuredRequestedProvider = query.providerId
-    ? listConfiguredSystemProviderInfos(deps.config.customAcpAgents, []).find(
-        (provider) => provider.id === query.providerId,
-      )
+    ? includeRequestedRegisteredProvider(
+        deps,
+        listConfiguredSystemProviderInfos(deps),
+        query.providerId,
+      ).find((provider) => provider.id === query.providerId)
     : undefined;
   const earlyModelResultPromise =
     hostId !== null && configuredRequestedProvider
       ? loadSystemProviderModels(deps, {
+          cwd: cwd ?? null,
           hostId,
           provider: configuredRequestedProvider,
+          access,
         })
       : null;
   let providers: ProviderInfo[];
@@ -414,7 +449,11 @@ export async function resolveSystemExecutionOptions(
     await earlyModelResultPromise?.catch(() => undefined);
     throw error;
   }
-  providers = includeRequestedKnownAcpProvider(providers, query.providerId);
+  providers = includeRequestedRegisteredProvider(
+    deps,
+    providers,
+    query.providerId,
+  );
   const requestedProvider = query.providerId
     ? providers.find((provider) => provider.id === query.providerId)
     : undefined;
@@ -435,13 +474,24 @@ export async function resolveSystemExecutionOptions(
     };
   }
 
+  if (!modelsProvider.available) {
+    return {
+      providers,
+      permissionCeiling,
+      ...unavailableProviderModelResult(modelsProvider.id),
+    };
+  }
+
   if (hostId === null) {
-    const { models, selectedOnlyModels } = appendCustomModels({
-      customModels: deps.config.customModels,
-      models: [],
-      providerId: modelsProvider.id,
-      selectedOnlyModels: [],
-    });
+    const { models, selectedOnlyModels } = appendCustomModels(
+      deps.providerRegistry,
+      {
+        customModels: listVisibleCustomModels(deps),
+        models: [],
+        providerId: modelsProvider.id,
+        selectedOnlyModels: [],
+      },
+    );
     return {
       providers,
       permissionCeiling,
@@ -461,16 +511,21 @@ export async function resolveSystemExecutionOptions(
     earlyModelResultPromise !== null
       ? await earlyModelResultPromise
       : await loadSystemProviderModels(deps, {
+          cwd: cwd ?? null,
           hostId,
           provider: modelsProvider,
+          access,
         });
 
-  const { models, selectedOnlyModels } = appendCustomModels({
-    customModels: deps.config.customModels,
-    models: modelResult.models,
-    providerId: modelsProvider.id,
-    selectedOnlyModels: modelResult.selectedOnlyModels,
-  });
+  const { models, selectedOnlyModels } = appendCustomModels(
+    deps.providerRegistry,
+    {
+      customModels: listVisibleCustomModels(deps),
+      models: modelResult.models,
+      providerId: modelsProvider.id,
+      selectedOnlyModels: modelResult.selectedOnlyModels,
+    },
+  );
 
   return {
     providers,
@@ -483,99 +538,57 @@ export async function resolveSystemExecutionOptions(
 
 async function loadSystemProviderModels(
   deps: LoggedWorkSessionDeps,
-  {
-    hostId,
-    provider,
-  }: {
+  args: {
+    cwd: string | null;
     hostId: string;
     provider: ProviderInfo;
+    access: ProviderModelCatalogAccess;
   },
 ): Promise<ModelListResult> {
-  const customAcpAgent = findCustomAcpAgentForProviderId(
-    deps.config.customAcpAgents,
-    provider.id,
+  if (!args.provider.available) {
+    return unavailableProviderModelResult(args.provider.id);
+  }
+  const result = await deps.lifecycleDedupers.providerModelCatalogs.read(
+    deps,
+    args,
   );
-  const knownAcpAgent =
-    customAcpAgent === undefined
-      ? findKnownAcpAgentForProviderId(provider.id)
-      : undefined;
-  try {
-    const { models, selectedOnlyModels } = await callHostRetryableOnlineRpc(
-      deps,
-      {
-        hostId,
-        timeoutMs: COMMAND_TIMEOUT_MS,
-        command: {
-          type: "provider.list_models",
-          providerId: provider.id,
-          ...(customAcpAgent !== undefined
-            ? {
-                acpLaunchSpec: normalizeHostDaemonAcpLaunchSpec(customAcpAgent),
-              }
-            : knownAcpAgent !== undefined
-              ? {
-                  acpLaunchSpec:
-                    normalizeHostDaemonAcpLaunchSpec(knownAcpAgent),
-                }
-              : {}),
-        },
-      },
-    );
+  if (result.kind === "catalog") {
     return {
-      models,
-      selectedOnlyModels,
+      models: result.models,
+      selectedOnlyModels: result.selectedOnlyModels,
       modelLoadError: null,
     };
-  } catch (error) {
-    if (
-      !(error instanceof ApiError) ||
-      (error.status !== 502 && error.status !== 504)
-    ) {
-      throw error;
-    }
-    deps.logger.warn(
-      {
-        ...expectedFallbackErrorLogFields(error),
-        hostId,
-        providerId: provider.id,
-      },
-      "Failed to resolve provider models",
-    );
-    const modelLoadError = buildModelLoadError({
-      error,
-      provider,
-    });
-    return {
-      models: listFallbackModelsForLoadError({
-        code: modelLoadError.code,
-        providerId: provider.id,
-      }),
-      selectedOnlyModels: [],
-      modelLoadError,
-    };
   }
+  return {
+    models: listFallbackModelsForLoadError(deps, {
+      code: result.code,
+      providerId: args.provider.id,
+    }),
+    selectedOnlyModels: [],
+    modelLoadError: { providerId: args.provider.id, code: result.code },
+  };
 }
 
-// A transient probe failure is not evidence that a model was retired, so the
-// picker gets a provisional list instead of an empty one. `modelLoadError` stays
-// set, which is what keeps callers treating this list as unverified: absence
-// from it must never trigger thread model recovery. `missing_executable` and
-// `auth_required` are excluded on purpose — those are actionable setup states
-// the app routes to an install/auth prompt, so offering models there would only
-// defer the real failure to submit time.
-function listFallbackModelsForLoadError({
-  code,
-  providerId,
-}: {
-  code: SystemExecutionOptionsModelLoadErrorCode;
-  providerId: string;
-}): AvailableModel[] {
-  if (providerId !== "claude-code") {
+function listFallbackModelsForLoadError(
+  deps: Pick<LoggedWorkSessionDeps, "providerRegistry">,
+  {
+    code,
+    providerId,
+  }: {
+    code: SystemExecutionOptionsModelLoadErrorCode;
+    providerId: string;
+  },
+): AvailableModel[] {
+  if (code !== "timeout" && code !== "failed") {
     return [];
   }
-  return code === "timeout" || code === "failed"
-    ? listClaudeCodeFallbackModels()
-    : [];
+  const fallback = deps.providerRegistry.get(providerId)?.fallbackModels ?? [];
+  return fallback.map((model) => ({
+    ...model,
+    supportedReasoningEfforts: model.supportedReasoningEfforts.map(
+      (effort) => ({ ...effort }),
+    ),
+  }));
 }
 
 function buildModelLoadError({
@@ -584,24 +597,6 @@ function buildModelLoadError({
 }: BuildModelLoadErrorArgs): SystemExecutionOptionsModelLoadError {
   return {
     providerId: provider.id,
-    code: toModelLoadErrorCode(error),
+    code: toProviderModelCatalogFailureCode(error),
   };
-}
-
-function toModelLoadErrorCode(
-  error: ApiError,
-): SystemExecutionOptionsModelLoadErrorCode {
-  if (error.body.code === "command_timeout") {
-    return "timeout";
-  }
-
-  if (error.body.code === "missing_executable") {
-    return "missing_executable";
-  }
-
-  if (error.body.code === "auth_required") {
-    return "auth_required";
-  }
-
-  return "failed";
 }

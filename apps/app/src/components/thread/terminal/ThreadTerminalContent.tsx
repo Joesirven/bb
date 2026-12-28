@@ -6,14 +6,15 @@ import { ThreadTerminalView } from "./ThreadTerminalView";
 import type { ThreadTerminalController } from "./useThreadTerminalController";
 
 interface ThreadTerminalContentProps {
+  autoFocus?: boolean;
   controller: ThreadTerminalController;
+  onAutoFocusHandled?: () => void;
   onOpenLink?: MarkdownPreviewLinkHandler;
   onSelectionAddToChat?: (text: string) => void;
 }
 
 interface InactiveTerminalContent {
   canStartReplacement: boolean;
-  description: string | null;
   title: string;
 }
 
@@ -30,38 +31,34 @@ function getInactiveTerminalContent({
     case "disconnected":
       return {
         canStartReplacement: canCreateTerminal,
-        description: null,
         title: "Terminal disconnected",
       };
     case "exited":
       return {
         canStartReplacement: false,
-        description: null,
         title: "Terminal exited",
       };
     case "starting":
       return {
         canStartReplacement: false,
-        description: null,
         title: "Terminal starting",
       };
     case "running":
       return {
         canStartReplacement: false,
-        description: null,
         title: "Terminal running",
       };
   }
 }
 
 export function ThreadTerminalContent({
+  autoFocus = false,
   controller,
+  onAutoFocusHandled,
   onOpenLink,
   onSelectionAddToChat,
 }: ThreadTerminalContentProps) {
-  // Keep the terminal UI entirely unmounted while its panel is hidden. In
-  // particular, mounting ThreadTerminalView initializes xterm and its socket.
-  if (!controller.isPanelOpen) {
+  if (!controller.shouldMountTerminalView) {
     return null;
   }
 
@@ -98,11 +95,6 @@ export function ThreadTerminalContent({
             <p className="font-medium text-foreground">
               {inactiveContent.title}
             </p>
-            {inactiveContent.description !== null ? (
-              <p className="mt-1 text-muted-foreground">
-                {inactiveContent.description}
-              </p>
-            ) : null}
           </div>
           {inactiveContent.canStartReplacement ? (
             <Button
@@ -126,9 +118,12 @@ export function ThreadTerminalContent({
 
   return (
     <ThreadTerminalView
+      autoFocus={autoFocus}
       isPanelOpen={controller.isPanelOpen}
+      onAutoFocusHandled={onAutoFocusHandled}
       onOpenLink={onOpenLink}
       onSelectionAddToChat={onSelectionAddToChat}
+      onSessionChange={controller.handleActiveTerminalSessionChange}
       onTitleChange={controller.handleActiveTerminalTitleChange}
       onUserInput={controller.handleActiveTerminalUserInput}
       session={controller.activeSession}

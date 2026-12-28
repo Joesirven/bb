@@ -1,20 +1,18 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useUploadPromptAttachment } from "@/hooks/mutations/project-mutations";
-import type { PromptDraftAttachment } from "@/lib/prompt-draft";
-import type { InlineQueuedMessageEditState } from "./useInlineQueuedMessageEditing";
+import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { BbHttpError } from "@/lib/sdk";
+import type { PromptDraftAttachment } from "@bb/client-core";
+import type { InlineComposerDraftSession } from "./useActiveComposerDraft";
 
 interface UseComposerAttachmentUploadsArgs {
   projectId: string;
-  /** Appends an uploaded attachment to the bottom composer draft. */
   addDraftAttachment: (attachment: PromptDraftAttachment) => void;
-  inlineEditingQueuedMessage: InlineQueuedMessageEditState | null;
-  inlineEditingQueuedMessageRef: React.RefObject<InlineQueuedMessageEditState | null>;
-  commitInlineQueuedMessage: (
-    next: InlineQueuedMessageEditState | null,
-  ) => void;
+  inlineEditSessionId: number | null;
+  inlineSessionRef: React.RefObject<InlineComposerDraftSession | null>;
 }
 
-export interface UseComposerAttachmentUploadsResult {
+interface UseComposerAttachmentUploadsResult {
   bottomAttachmentError: string | null;
   setBottomAttachmentError: (error: string | null) => void;
   handleAttachBottomFiles: (files: File[]) => Promise<void>;
@@ -25,99 +23,86 @@ export interface UseComposerAttachmentUploadsResult {
   isAttachingInlineFiles: boolean;
 }
 
-interface AttachmentOperationState {
+interface DraftAttachmentUploadTarget {
+  key: string;
+  addAttachment: (attachment: PromptDraftAttachment) => void;
+}
+
+interface UseDraftAttachmentUploadsArgs {
+  projectId: string;
+  target: DraftAttachmentUploadTarget | null;
+}
+
+interface UseDraftAttachmentUploadsResult {
+  attachmentError: string | null;
+  setAttachmentError: (error: string | null) => void;
+  handleAttachFiles: (files: File[]) => Promise<void>;
+  isAttachingFiles: boolean;
+}
+
+interface DraftAttachmentOperationState {
   error: string | null;
   pendingCount: number;
+  targetKey: string | null;
 }
 
-interface InlineAttachmentOperationState extends AttachmentOperationState {
-  editSessionId: number | null;
+function uploadRejectionReason(error: unknown): string | null {
+  return error instanceof BbHttpError
+    ? getMutationErrorMessage({ error, fallbackMessage: "Request failed" })
+    : null;
 }
 
-/**
- * Uploads dropped/picked files for either independently mounted composer. The
- * inline owner is captured per invocation so a dismissed edit session cannot
- * receive a late upload.
- */
-export function useComposerAttachmentUploads({
+function attachFailureMessage(
+  failedFiles: readonly string[],
+  reason: string | null,
+): string {
+  const names = failedFiles.join(", ");
+  return reason === null
+    ? `Failed to attach: ${names}`
+    : `Failed to attach ${names}: ${reason}`;
+}
+
+export function useDraftAttachmentUploads({
   projectId,
-  addDraftAttachment,
-  inlineEditingQueuedMessage,
-  inlineEditingQueuedMessageRef,
-  commitInlineQueuedMessage,
-}: UseComposerAttachmentUploadsArgs): UseComposerAttachmentUploadsResult {
+  target,
+}: UseDraftAttachmentUploadsArgs): UseDraftAttachmentUploadsResult {
   const uploadPromptAttachment = useUploadPromptAttachment();
-  const [bottomOperation, setBottomOperation] =
-    useState<AttachmentOperationState>({ error: null, pendingCount: 0 });
-  const [inlineOperation, setInlineOperation] =
-    useState<InlineAttachmentOperationState>({
-      editSessionId: null,
-      error: null,
-      pendingCount: 0,
-    });
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const [operation, setOperation] = useState<DraftAttachmentOperationState>({
+    error: null,
+    pendingCount: 0,
+    targetKey: null,
+  });
+  const targetKey = target?.key ?? null;
+  const isCurrentOperation = operation.targetKey === targetKey;
 
-  const setBottomAttachmentError = useCallback((error: string | null) => {
-    setBottomOperation((current) => ({ ...current, error }));
-  }, []);
-  const setInlineAttachmentError = useCallback(
+  const setAttachmentError = useCallback(
     (error: string | null) => {
-      const editSessionId = inlineEditingQueuedMessage?.editSessionId ?? null;
-      setInlineOperation((current) => ({
-        editSessionId,
+      setOperation((current) => ({
         error,
         pendingCount:
-          current.editSessionId === editSessionId ? current.pendingCount : 0,
+          current.targetKey === targetKey ? current.pendingCount : 0,
+        targetKey,
       }));
     },
-    [inlineEditingQueuedMessage?.editSessionId],
+    [targetKey],
   );
-
-  const handleAttachBottomFiles = useCallback(
+  const handleAttachFiles = useCallback(
     async (files: File[]) => {
-      if (files.length === 0) return;
-      setBottomOperation((current) => ({
-        error: null,
-        pendingCount: current.pendingCount + 1,
-      }));
-      const failedFiles: string[] = [];
-      try {
-        for (const file of files) {
-          try {
-            const uploaded = await uploadPromptAttachment.mutateAsync({
-              projectId,
-              file,
-            });
-            addDraftAttachment(uploaded);
-          } catch {
-            failedFiles.push(file.name);
-          }
-        }
-      } finally {
-        setBottomOperation((current) => ({
-          error:
-            failedFiles.length > 0
-              ? `Failed to attach: ${failedFiles.join(", ")}`
-              : current.error,
-          pendingCount: Math.max(0, current.pendingCount - 1),
-        }));
-      }
-    },
-    [addDraftAttachment, projectId, uploadPromptAttachment],
-  );
-  const handleAttachInlineFiles = useCallback(
-    async (files: File[]) => {
-      if (!inlineEditingQueuedMessage || files.length === 0) return;
-      const { editSessionId, ownerThreadId, queuedMessageId } =
-        inlineEditingQueuedMessage;
-      setInlineOperation((current) => ({
-        editSessionId,
+      const activeTarget = targetRef.current;
+      if (!activeTarget || files.length === 0) return;
+      const capturedTargetKey = activeTarget.key;
+      setOperation((current) => ({
         error: null,
         pendingCount:
-          current.editSessionId === editSessionId
+          current.targetKey === capturedTargetKey
             ? current.pendingCount + 1
             : 1,
+        targetKey: capturedTargetKey,
       }));
       const failedFiles: string[] = [];
+      let rejectionReason: string | null = null;
       try {
         for (const file of files) {
           try {
@@ -125,69 +110,95 @@ export function useComposerAttachmentUploads({
               projectId,
               file,
             });
-            const current = inlineEditingQueuedMessageRef.current;
-            if (
-              current?.editSessionId === editSessionId &&
-              current.ownerThreadId === ownerThreadId &&
-              current.queuedMessageId === queuedMessageId &&
-              !current.draft.attachments.some(
-                (existing) => existing.path === uploaded.path,
-              )
-            ) {
-              commitInlineQueuedMessage({
-                ...current,
-                draft: {
-                  ...current.draft,
-                  attachments: [...current.draft.attachments, uploaded],
-                },
-              });
+            const currentTarget = targetRef.current;
+            if (currentTarget?.key === capturedTargetKey) {
+              currentTarget.addAttachment(uploaded);
             }
-          } catch {
+          } catch (error) {
             failedFiles.push(file.name);
+            rejectionReason ??= uploadRejectionReason(error);
           }
         }
       } finally {
-        setInlineOperation((current) =>
-          current.editSessionId === editSessionId
+        setOperation((current) =>
+          current.targetKey === capturedTargetKey
             ? {
-                editSessionId,
                 error:
                   failedFiles.length > 0 &&
-                  inlineEditingQueuedMessageRef.current?.editSessionId ===
-                    editSessionId
-                    ? `Failed to attach: ${failedFiles.join(", ")}`
+                  targetRef.current?.key === capturedTargetKey
+                    ? attachFailureMessage(failedFiles, rejectionReason)
                     : current.error,
                 pendingCount: Math.max(0, current.pendingCount - 1),
+                targetKey: capturedTargetKey,
               }
             : current,
         );
       }
     },
-    [
-      commitInlineQueuedMessage,
-      inlineEditingQueuedMessage,
-      inlineEditingQueuedMessageRef,
-      projectId,
-      uploadPromptAttachment,
-    ],
+    [projectId, uploadPromptAttachment],
   );
 
-  const currentInlineEditSessionId =
-    inlineEditingQueuedMessage?.editSessionId ?? null;
-  const isCurrentInlineOperation =
-    inlineOperation.editSessionId === currentInlineEditSessionId;
+  return {
+    attachmentError: isCurrentOperation ? operation.error : null,
+    setAttachmentError,
+    handleAttachFiles,
+    isAttachingFiles: isCurrentOperation && operation.pendingCount > 0,
+  };
+}
+
+export function useComposerAttachmentUploads({
+  projectId,
+  addDraftAttachment,
+  inlineEditSessionId,
+  inlineSessionRef,
+}: UseComposerAttachmentUploadsArgs): UseComposerAttachmentUploadsResult {
+  const {
+    attachmentError: bottomAttachmentError,
+    setAttachmentError: setBottomAttachmentError,
+    handleAttachFiles: handleAttachBottomFiles,
+    isAttachingFiles: isAttachingBottomFiles,
+  } = useDraftAttachmentUploads({
+    projectId,
+    target: { key: "bottom", addAttachment: addDraftAttachment },
+  });
+  const addInlineAttachment = useCallback(
+    (uploaded: PromptDraftAttachment) => {
+      const current = inlineSessionRef.current;
+      if (current === null || current.editSessionId !== inlineEditSessionId) {
+        return;
+      }
+      current.setDraft((draft) =>
+        draft.attachments.some((existing) => existing.path === uploaded.path)
+          ? draft
+          : { ...draft, attachments: [...draft.attachments, uploaded] },
+      );
+    },
+    [inlineEditSessionId, inlineSessionRef],
+  );
+  const {
+    attachmentError: inlineAttachmentError,
+    setAttachmentError: setInlineAttachmentError,
+    handleAttachFiles: handleAttachInlineFiles,
+    isAttachingFiles: isAttachingInlineFiles,
+  } = useDraftAttachmentUploads({
+    projectId,
+    target:
+      inlineEditSessionId !== null
+        ? {
+            key: String(inlineEditSessionId),
+            addAttachment: addInlineAttachment,
+          }
+        : null,
+  });
 
   return {
-    bottomAttachmentError: bottomOperation.error,
+    bottomAttachmentError,
     setBottomAttachmentError,
     handleAttachBottomFiles,
-    isAttachingBottomFiles: bottomOperation.pendingCount > 0,
-    inlineAttachmentError: isCurrentInlineOperation
-      ? inlineOperation.error
-      : null,
+    isAttachingBottomFiles,
+    inlineAttachmentError,
     setInlineAttachmentError,
     handleAttachInlineFiles,
-    isAttachingInlineFiles:
-      isCurrentInlineOperation && inlineOperation.pendingCount > 0,
+    isAttachingInlineFiles,
   };
 }

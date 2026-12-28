@@ -15,9 +15,10 @@ import {
   type HostDaemonConnectShares,
   type HostDaemonConnectTunnelIdentity,
 } from "@bb/host-daemon-contract";
+import { connectPublicProtocol } from "@bb/connect-client";
 import type { HostDaemonLogger } from "../logger.js";
 
-export type ConnectTunnelState = "connected" | "reconnecting" | "offline";
+type ConnectTunnelState = "connected" | "reconnecting" | "offline";
 
 export interface ConnectTunnelStatus {
   state: ConnectTunnelState;
@@ -37,7 +38,7 @@ export type ConnectTunnelFetch = (
   init?: RequestInit,
 ) => Promise<Response>;
 
-export interface ConnectTunnelClientOptions {
+interface ConnectTunnelClientOptions {
   serverUrl: string;
   hostName: string;
   machineCredential?: string;
@@ -54,7 +55,7 @@ interface TrustedConnectGate {
   baseDomain: string;
 }
 
-export class ConnectTunnelCredentialRejectedError extends Error {
+class ConnectTunnelCredentialRejectedError extends Error {
   readonly code = "credential_rejected";
 
   constructor(message: string) {
@@ -67,11 +68,6 @@ export function resolveTrustedConnectGate(
   serverUrl: string,
 ): TrustedConnectGate {
   const parsed = new URL(serverUrl);
-  if (parsed.protocol !== "https:") {
-    throw new Error(
-      `bb connect machine credentials require an HTTPS enrollment server, got ${parsed.origin}`,
-    );
-  }
   const firstDot = parsed.hostname.indexOf(".");
   if (firstDot <= 0 || firstDot === parsed.hostname.length - 1) {
     throw new Error(
@@ -79,27 +75,37 @@ export function resolveTrustedConnectGate(
     );
   }
   const baseHostname = parsed.hostname.slice(firstDot + 1);
+  const baseDomain = `${baseHostname}${parsed.port ? `:${parsed.port}` : ""}`;
+  if (parsed.protocol !== connectPublicProtocol(baseDomain)) {
+    throw new Error(
+      `bb connect machine credentials require HTTPS, or HTTP for a local *.localhost enrollment server, got ${parsed.origin}`,
+    );
+  }
   return {
     apiOrigin: parsed.origin,
-    baseDomain: `${baseHostname}${parsed.port ? `:${parsed.port}` : ""}`,
+    baseDomain,
   };
 }
 
 export function buildMachineTunnelUrl(
   identity: HostDaemonConnectTunnelIdentity,
 ): string {
+  const websocketProtocol =
+    connectPublicProtocol(identity.baseDomain) === "https:" ? "wss:" : "ws:";
   const url = new URL(
-    `wss://${identity.label}.${identity.baseDomain}/__tunnel`,
+    `${websocketProtocol}//${identity.label}.${identity.baseDomain}/__tunnel`,
   );
   url.searchParams.set(TUNNEL_PROTOCOL_QUERY_PARAM, String(PROTOCOL_VERSION));
   return url.toString();
 }
 
-/**
- * Host-local connect primitive. The server supplies only desired ports. This
- * daemon derives the credential-bearing gate destination from its own trusted
- * enrollment URL and assigns its own label using its machine credential.
- */
+export function buildMachineSharePublicOrigin(
+  identity: HostDaemonConnectTunnelIdentity,
+  port: number,
+): string {
+  return `${connectPublicProtocol(identity.baseDomain)}//${identity.label}--${port}.${identity.baseDomain}`;
+}
+
 export class ConnectTunnelClient {
   private readonly createWebSocket: CreateTunnelWebSocket;
   private readonly fetchFn: ConnectTunnelFetch;
@@ -142,7 +148,6 @@ export class ConnectTunnelClient {
     };
   }
 
-  /** Apply a pushed replacement only when it advances the host generation. */
   replaceShareSet(shares: HostDaemonConnectShares): boolean {
     if (shares.generation <= this.generation) {
       return false;
@@ -151,13 +156,11 @@ export class ConnectTunnelClient {
     return true;
   }
 
-  /** Session-open state resets the in-memory server generation epoch. */
   replaceAuthoritativeShareSet(shares: HostDaemonConnectShares): void {
     this.applyShareSet(shares);
     this.reportCurrentIdentity();
   }
 
-  /** Idempotent RPC seam used by the server to obtain read-only share URLs. */
   ensureTunnelIdentity(): Promise<HostDaemonConnectTunnelIdentity> {
     if (this.identity) {
       return Promise.resolve(this.identity);
@@ -255,8 +258,6 @@ export class ConnectTunnelClient {
       (port) => !this.ports.has(port),
     );
     if (removedPort) {
-      // TunnelSession resolves only new opens dynamically. Restarting revokes
-      // already-live HTTP and WebSocket streams to every removed target.
       this.stopCurrentConnection();
     }
     this.state = "reconnecting";
@@ -450,7 +451,7 @@ export class ConnectTunnelClient {
       kind: "ok",
       resolved: {
         origin: `http://127.0.0.1:${port}`,
-        publicOrigin: `https://${identity.label}--${port}.${identity.baseDomain}`,
+        publicOrigin: buildMachineSharePublicOrigin(identity, port),
         host: `127.0.0.1:${port}`,
       },
     };

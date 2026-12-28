@@ -1,11 +1,22 @@
+export * from "./event-loop-delay.js";
+export * from "./plugin-process-paths.js";
 import type { ChildProcess, StdioOptions } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { access, lstat, readdir, readlink, realpath } from "node:fs/promises";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import type { Readable, Writable } from "node:stream";
 import crossSpawn from "cross-spawn";
 
-export interface PortableSpawnRequest {
+interface PortableSpawnRequest {
   command: string;
   args: string[];
   cwd?: string;
@@ -16,7 +27,7 @@ export interface PortableSpawnRequest {
 
 export type PortableChildProcess = ChildProcess;
 
-export interface PortablePipedSpawnRequest {
+interface PortablePipedSpawnRequest {
   command: string;
   args: string[];
   cwd?: string;
@@ -24,48 +35,82 @@ export interface PortablePipedSpawnRequest {
   env?: NodeJS.ProcessEnv;
 }
 
-export interface PortablePipedChildProcess extends PortableChildProcess {
+interface PortablePipedChildProcess extends PortableChildProcess {
   stdin: Writable;
   stdout: Readable;
   stderr: Readable;
 }
 
-export interface PortableOutputChildProcess extends PortableChildProcess {
+interface PortableOutputChildProcess extends PortableChildProcess {
   stdin: null;
   stdout: Readable;
   stderr: Readable;
 }
 
-export interface ResolveContainedPathArgs {
+interface KillProcessGroupArgs {
+  child: {
+    pid?: number | undefined;
+    kill: (signal: NodeJS.Signals) => unknown;
+  };
+  signal: NodeJS.Signals;
+}
+
+interface StopProcessGroupLeaderFirstArgs {
+  child: ChildProcess;
+  timeoutMs: number;
+  killGraceMs: number;
+}
+
+interface ProcessWithCwd {
+  pid: number;
+  cwd: string;
+}
+
+interface ListProcessesWithCwdUnderArgs {
+  directory: string;
+}
+
+interface KillProcessesWithCwdUnderArgs {
+  directory: string;
+  graceMs?: number;
+}
+
+interface ResolveContainedPathArgs {
   rootPath: string;
   candidatePath: string;
 }
 
 export interface SanitizeInheritedChildProcessEnvArgs {
   env: NodeJS.ProcessEnv;
+  shellPath?: string;
 }
 
-export type SafeProcessDiagnosticKind =
-  | "startupFailure"
-  | "uncaughtException";
+type SafeProcessDiagnosticKind = "startupFailure" | "uncaughtException";
 
-export interface SafeProcessDiagnosticsOptions {
+interface SafeProcessDiagnosticsOptions {
   logsDir: string;
   processName: string;
 }
 
-export interface WriteSafeProcessDiagnosticReportArgs
-  extends SafeProcessDiagnosticsOptions {
+interface WriteSafeProcessDiagnosticReportArgs extends SafeProcessDiagnosticsOptions {
   kind: SafeProcessDiagnosticKind;
   error: unknown;
   now?: () => Date;
   createReportId?: () => string;
 }
 
+const MAX_DIAGNOSTIC_ERROR_CAUSE_DEPTH = 8;
+const MAX_DIAGNOSTIC_AGGREGATE_ERRORS = 8;
+
 interface SafeProcessDiagnosticError {
   name: string;
   message: string;
   stack?: string;
+  code?: string;
+  cause?: SafeProcessDiagnosticError;
+  errors?: SafeProcessDiagnosticError[];
+  errorsTruncated?: number;
+  truncationReason?: "cycle" | "depth";
 }
 
 interface SafeProcessDiagnosticReport {
@@ -137,6 +182,249 @@ export function spawnPortableOutputProcess(
   return child;
 }
 
+export function supportsProcessGroups(): boolean {
+  return process.platform !== "win32";
+}
+
+export function killProcessGroup(args: KillProcessGroupArgs): void {
+  if (supportsProcessGroups() && args.child.pid !== undefined) {
+    try {
+      process.kill(-args.child.pid, args.signal);
+      return;
+    } catch {}
+  }
+  args.child.kill(args.signal);
+}
+
+export function isProcessGroupAlive(child: {
+  pid?: number | undefined;
+}): boolean {
+  if (!supportsProcessGroups() || child.pid === undefined) {
+    return false;
+  }
+  try {
+    process.kill(-child.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasChildExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+const PROCESS_GROUP_EXIT_POLL_MS = 100;
+
+export function stopProcessGroupLeaderFirst(
+  args: StopProcessGroupLeaderFirstArgs,
+): Promise<void> {
+  const { child, timeoutMs, killGraceMs } = args;
+  if (hasChildExited(child) && !isProcessGroupAlive(child)) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolveStop) => {
+    let settled = false;
+    let hardTimer: NodeJS.Timeout | undefined;
+    let poll: NodeJS.Timeout | undefined;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(softTimer);
+      if (hardTimer !== undefined) {
+        clearTimeout(hardTimer);
+      }
+      if (poll !== undefined) {
+        clearInterval(poll);
+      }
+      resolveStop();
+    };
+    const groupGone = (): boolean =>
+      hasChildExited(child) && !isProcessGroupAlive(child);
+    const softTimer = setTimeout(() => {
+      if (groupGone()) {
+        finish();
+        return;
+      }
+      killProcessGroup({ child, signal: "SIGKILL" });
+      if (killGraceMs <= 0) {
+        finish();
+        return;
+      }
+      hardTimer = setTimeout(finish, killGraceMs);
+    }, timeoutMs);
+
+    const stopSurvivingMembers = (): void => {
+      if (!isProcessGroupAlive(child)) {
+        finish();
+        return;
+      }
+      killProcessGroup({ child, signal: "SIGTERM" });
+      poll = setInterval(() => {
+        if (!isProcessGroupAlive(child)) {
+          finish();
+        }
+      }, PROCESS_GROUP_EXIT_POLL_MS);
+    };
+
+    if (hasChildExited(child)) {
+      stopSurvivingMembers();
+      return;
+    }
+    child.once("exit", stopSurvivingMembers);
+    child.kill("SIGTERM");
+  });
+}
+
+function isPathUnderDirectory(candidate: string, directory: string): boolean {
+  const normalized = candidate.endsWith(" (deleted)")
+    ? candidate.slice(0, -" (deleted)".length)
+    : candidate;
+  return (
+    normalized === directory || normalized.startsWith(`${directory}${sep}`)
+  );
+}
+
+async function listLinuxProcessCwds(): Promise<ProcessWithCwd[]> {
+  const entries = await readdir("/proc");
+  const results: ProcessWithCwd[] = [];
+  await Promise.all(
+    entries.map(async (entry) => {
+      if (!/^\d+$/.test(entry)) {
+        return;
+      }
+      try {
+        const cwd = await readlink(`/proc/${entry}/cwd`);
+        results.push({ pid: Number(entry), cwd });
+      } catch {}
+    }),
+  );
+  return results;
+}
+
+async function listLsofProcessCwds(): Promise<ProcessWithCwd[]> {
+  const child = spawnPortableOutputProcess({
+    command: "lsof",
+    args: ["-a", "-d", "cwd", "-F", "pn", "-w", "-n"],
+  });
+  const chunks: Buffer[] = [];
+  child.stdout.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+  child.stderr.resume();
+  await new Promise<void>((resolveExit) => {
+    child.once("error", () => resolveExit());
+    child.once("exit", () => resolveExit());
+  });
+  const results: ProcessWithCwd[] = [];
+  let pid: number | null = null;
+  for (const line of Buffer.concat(chunks).toString("utf8").split("\n")) {
+    if (line.startsWith("p")) {
+      pid = Number(line.slice(1));
+    } else if (line.startsWith("n") && pid !== null) {
+      results.push({ pid, cwd: line.slice(1) });
+    }
+  }
+  return results;
+}
+
+async function resolveSweepDirectory(
+  directory: string,
+): Promise<string | null> {
+  const resolved = resolve(directory);
+  let parent = dirname(resolved);
+  try {
+    parent = await realpath(parent);
+  } catch {}
+  const canonical = join(parent, basename(resolved));
+  try {
+    if ((await lstat(canonical)).isSymbolicLink()) {
+      return null;
+    }
+  } catch {}
+  return canonical;
+}
+
+export async function listProcessesWithCwdUnder(
+  args: ListProcessesWithCwdUnderArgs,
+): Promise<ProcessWithCwd[]> {
+  if (process.platform === "win32") {
+    return [];
+  }
+  const directory = await resolveSweepDirectory(args.directory);
+  if (directory === null) {
+    return [];
+  }
+  const all =
+    process.platform === "linux"
+      ? await listLinuxProcessCwds()
+      : await listLsofProcessCwds();
+  return all.filter(
+    (entry) =>
+      entry.pid !== process.pid && isPathUnderDirectory(entry.cwd, directory),
+  );
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function delay(ms: number): Promise<void> {
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+const MAX_CWD_SWEEP_ROUNDS = 5;
+
+function signalProcesses(
+  targets: ProcessWithCwd[],
+  signal: NodeJS.Signals,
+  signalled: Map<number, ProcessWithCwd>,
+): void {
+  for (const target of targets) {
+    try {
+      process.kill(target.pid, signal);
+      signalled.set(target.pid, target);
+    } catch {}
+  }
+}
+
+export async function killProcessesWithCwdUnder(
+  args: KillProcessesWithCwdUnderArgs,
+): Promise<ProcessWithCwd[]> {
+  const graceMs = args.graceMs ?? 2000;
+  const signalled = new Map<number, ProcessWithCwd>();
+  for (let round = 0; round < MAX_CWD_SWEEP_ROUNDS; round += 1) {
+    const targets = await listProcessesWithCwdUnder({
+      directory: args.directory,
+    });
+    if (targets.length === 0) {
+      break;
+    }
+    signalProcesses(targets, "SIGTERM", signalled);
+    const deadline = Date.now() + graceMs;
+    while (
+      Date.now() < deadline &&
+      targets.some((target) => isProcessAlive(target.pid))
+    ) {
+      await delay(50);
+    }
+    const survivors = await listProcessesWithCwdUnder({
+      directory: args.directory,
+    });
+    if (survivors.length === 0) {
+      break;
+    }
+    signalProcesses(survivors, "SIGKILL", signalled);
+    await delay(50);
+  }
+  return Array.from(signalled.values());
+}
+
 export function resolveContainedPath(
   args: ResolveContainedPathArgs,
 ): string | null {
@@ -159,10 +447,26 @@ export function resolveContainedPath(
   return resolvedCandidatePath;
 }
 
-/**
- * Removes bb runtime-owned env from an inherited process env. Callers should
- * overlay only the child-specific bb env they intentionally expose afterward.
- */
+export function isPathWithinDirectory(
+  directoryPath: string,
+  candidatePath: string,
+): boolean {
+  const relativePath = relative(directoryPath, candidatePath);
+  return (
+    relativePath === "" ||
+    (!relativePath.startsWith("..") && !isAbsolute(relativePath))
+  );
+}
+
+export async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeInheritedChildProcessEnv(
   args: SanitizeInheritedChildProcessEnvArgs,
 ): NodeJS.ProcessEnv {
@@ -176,7 +480,28 @@ export function sanitizeInheritedChildProcessEnv(
     }
     sanitizedEnv[key] = value;
   }
+  if (args.shellPath !== undefined) {
+    sanitizedEnv.PATH = args.shellPath;
+  }
   return sanitizedEnv;
+}
+
+const NPM_SCRIPT_POLICY_ENV_KEYS: ReadonlySet<string> = new Set([
+  "npm_config_allow_scripts",
+  "npm_config_ignore_scripts",
+  "npm_config_foreground_scripts",
+]);
+
+export function omitNpmScriptPolicyEnv(
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (NPM_SCRIPT_POLICY_ENV_KEYS.has(key.toLowerCase())) continue;
+    childEnv[key] = value;
+  }
+  return childEnv;
 }
 
 function createCurrentDiagnosticDate(): Date {
@@ -192,10 +517,33 @@ function formatDiagnosticTimestamp(date: Date): string {
   return date.toISOString().replace(/[:.]/g, "-");
 }
 
+function createTruncatedDiagnosticError(
+  truncationReason: "cycle" | "depth",
+): SafeProcessDiagnosticError {
+  return {
+    name: "TruncatedErrorCause",
+    message:
+      truncationReason === "cycle"
+        ? "Error cause serialization stopped because the cause chain contains a cycle"
+        : `Error cause serialization stopped at the maximum depth of ${MAX_DIAGNOSTIC_ERROR_CAUSE_DEPTH}`,
+    truncationReason,
+  };
+}
+
 function serializeDiagnosticError(
   error: unknown,
+  seenErrors: Set<Error> = new Set(),
+  depth = 0,
 ): SafeProcessDiagnosticError {
   if (error instanceof Error) {
+    if (seenErrors.has(error)) {
+      return createTruncatedDiagnosticError("cycle");
+    }
+    if (depth >= MAX_DIAGNOSTIC_ERROR_CAUSE_DEPTH) {
+      return createTruncatedDiagnosticError("depth");
+    }
+    seenErrors.add(error);
+
     const serialized: SafeProcessDiagnosticError = {
       name: error.name,
       message: error.message,
@@ -203,6 +551,30 @@ function serializeDiagnosticError(
     if (error.stack !== undefined) {
       serialized.stack = error.stack;
     }
+    if ("code" in error && typeof error.code === "string") {
+      serialized.code = error.code;
+    }
+    if (error.cause !== undefined) {
+      serialized.cause = serializeDiagnosticError(
+        error.cause,
+        seenErrors,
+        depth + 1,
+      );
+    }
+    if (error instanceof AggregateError) {
+      const aggregateErrors = error.errors.slice(
+        0,
+        MAX_DIAGNOSTIC_AGGREGATE_ERRORS,
+      );
+      serialized.errors = aggregateErrors.map((aggregateError) =>
+        serializeDiagnosticError(aggregateError, seenErrors, depth + 1),
+      );
+      const errorsTruncated = error.errors.length - aggregateErrors.length;
+      if (errorsTruncated > 0) {
+        serialized.errorsTruncated = errorsTruncated;
+      }
+    }
+    seenErrors.delete(error);
     return serialized;
   }
 
@@ -248,12 +620,6 @@ export function writeSafeProcessDiagnosticReport(
   return reportPath;
 }
 
-/**
- * Installs env-safe JS failure diagnostics. This intentionally avoids Node
- * process.report on supported runtimes because diagnostic reports can include
- * inherited environment secrets. It observes uncaught JS exceptions only;
- * native SIGSEGV/SIGABRT failures may terminate before JS can write anything.
- */
 export function installSafeProcessDiagnostics(
   options: SafeProcessDiagnosticsOptions,
 ): () => void {
@@ -267,9 +633,7 @@ export function installSafeProcessDiagnostics(
         kind: "uncaughtException",
         error,
       });
-    } catch {
-      // Preserve Node's original uncaught-exception behavior if logging fails.
-    }
+    } catch {}
   };
 
   process.on("uncaughtExceptionMonitor", handleUncaughtExceptionMonitor);

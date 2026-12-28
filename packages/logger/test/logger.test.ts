@@ -19,37 +19,6 @@ async function importFreshLogger() {
   return import("../src/index.js");
 }
 
-async function importFreshLoggerWithPinoTransportSpy() {
-  vi.resetModules();
-
-  // pino uses `export = pino` (CJS), but the runtime module after Node's
-  // ESM interop exposes `default` alongside the named callable. The TS type
-  // for `typeof import("pino")` is the function itself, so type the actual
-  // module shape explicitly to access `default`.
-  const actual = await vi.importActual<{ default: typeof import("pino") }>(
-    "pino",
-  );
-  const transportSpy = vi.fn(actual.default.transport);
-  const mockedPino = Object.assign(
-    ((...args: Parameters<typeof actual.default>) =>
-      actual.default(...args)) as typeof actual.default,
-    actual.default,
-    {
-      transport: transportSpy,
-    },
-  );
-
-  vi.doMock("pino", () => ({
-    default: mockedPino,
-  }));
-
-  const loggerModule = await import("../src/index.js");
-  return {
-    ...loggerModule,
-    transportSpy,
-  };
-}
-
 interface SubprocessLoggerResult {
   exitCode: number | null;
   stderr: string;
@@ -60,9 +29,12 @@ async function runLoggerInSubprocess(args: {
   dataDir: string;
   component: string;
   message: string;
+  timestampMs: number;
+  timezone: string;
 }): Promise<SubprocessLoggerResult> {
   const script = `
     (async () => {
+      Date.now = () => ${JSON.stringify(args.timestampMs)};
       const { createLogger } = await import(${JSON.stringify(LOGGER_IMPORT_SPECIFIER)});
       const logger = createLogger({ component: ${JSON.stringify(args.component)} });
       logger.info({ marker: ${JSON.stringify(args.message)} }, ${JSON.stringify(args.message)});
@@ -79,9 +51,8 @@ async function runLoggerInSubprocess(args: {
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
     BB_DATA_DIR: args.dataDir,
+    TZ: args.timezone,
   };
-  // The logger skips pino-pretty under VITEST; clear it so the spawned
-  // process exercises the real stdout transport like production does.
   delete childEnv.VITEST;
 
   return new Promise((resolve, reject) => {
@@ -165,7 +136,6 @@ function readComponentLogLines(
 }
 
 afterEach(() => {
-  vi.doUnmock("pino");
   vi.resetModules();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -247,18 +217,19 @@ describe("createLogger", () => {
     const dataDir = createTempDir();
     const logDir = path.join(dataDir, "logs");
     const message = `stdout-behavior-${Date.now()}`;
+    const timestampMs = Date.parse("2026-08-08T02:53:23.000Z");
 
     const result = await runLoggerInSubprocess({
       component: "behavior-check",
       dataDir,
       message,
+      timestampMs,
+      timezone: "America/Los_Angeles",
     });
 
     expect(result.exitCode).toBe(0);
-    // Pretty output to stdout is the load-bearing half of the contract —
-    // the previous regression was silent dropping of this target.
     expect(result.stdout).toContain(message);
-    // Structured JSON to the rolling file is the other half.
+    expect(result.stdout).toContain("[19:53:23]");
     const entries = readComponentLogLines(logDir, "behavior-check");
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
@@ -266,34 +237,7 @@ describe("createLogger", () => {
       level: 30,
       marker: message,
       msg: message,
-    });
-  });
-
-  it("uses a direct file destination when stream mode is requested", async () => {
-    const dataDir = createTempDir();
-    vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
-
-    const { createLogger, transportSpy } =
-      await importFreshLoggerWithPinoTransportSpy();
-    const logger = createLogger({
-      component: "host-daemon",
-      transportMode: "stream",
-    });
-    const logDir = path.join(dataDir, "logs");
-
-    logger.info({ requestId: "req_2" }, "sandbox booted");
-    await waitFor(
-      () => readComponentLogLines(logDir, "host-daemon").length === 1,
-    );
-
-    expect(transportSpy).not.toHaveBeenCalled();
-    const entries = readComponentLogLines(logDir, "host-daemon");
-    expect(entries[0]).toMatchObject({
-      component: "host-daemon",
-      level: 30,
-      msg: "sandbox booted",
-      requestId: "req_2",
+      time: timestampMs,
     });
   });
 
@@ -307,7 +251,6 @@ describe("createLogger", () => {
     const logger = createLogger({
       component: "host-daemon",
       dataDir: explicitDataDir,
-      transportMode: "stream",
     });
 
     logger.info({ requestId: "req_explicit" }, "explicit data dir");

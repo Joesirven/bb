@@ -61,20 +61,20 @@ function createCountingLogger(): CountingLogger {
 function createRuntimeConfig(): ServerRuntimeConfig {
   return {
     appUrl: "https://ambient-app.example.test",
-    appSurface: "web",
     appVersion: "0.0.0-test",
     builtinSkillsRootPath: "/tmp/bb-test/builtin-skills",
-    customAcpAgents: [],
     customModels: [],
     dataDir: "/tmp/bb-test",
+    marketplaceUrl: "https://marketplace.invalid/marketplace.json",
     featureFlags: defaultFeatureFlags,
     hostDaemonPort: 38887,
     inheritedSkillsRootPaths: [],
+    inferenceFallbackModel: "openai/gpt-4o-mini-fallback",
     inferenceModel: "openai/gpt-4o-mini",
     isDevelopment: false,
     openAiApiKey: "ambient-openai-key",
     serverPort: 38886,
-    threadStorageRootPath: "/tmp/bb-test/thread-storage",
+    sharedSkillRoots: { user: [], project: [] },
     transcriptionModel: "openai/gpt-4o-transcribe",
   };
 }
@@ -90,6 +90,7 @@ describe("bb-app managed config", () => {
         config: {
           BB_APP_URL: "https://stored-app.example.test",
           BB_INFERENCE: "anthropic/claude-sonnet-4-5",
+          BB_INFERENCE_FALLBACK: "openai/gpt-5.4-mini",
           BB_TRANSCRIPTION: "openai/gpt-4o-transcribe",
         },
       },
@@ -103,6 +104,7 @@ describe("bb-app managed config", () => {
 
     expect(targetConfig).toMatchObject({
       appUrl: "https://stored-app.example.test",
+      inferenceFallbackModel: "openai/gpt-5.4-mini",
       inferenceModel: "anthropic/claude-sonnet-4-5",
       openAiApiKey: "stored-openai-key",
       transcriptionModel: "openai/gpt-4o-transcribe",
@@ -166,66 +168,26 @@ describe("bb-app managed config", () => {
     ]);
   });
 
-  it("applies custom ACP agents over the ambient runtime config", () => {
+  it("applies shared skill roots over the ambient runtime config", () => {
     const baseConfig = createRuntimeConfig();
     const targetConfig = createRuntimeConfig();
 
     applyBbAppManagedConfig({
       baseConfig,
       managedConfig: {
-        customAcpAgents: [
-          {
-            id: "my-agent",
-            displayName: "My Agent",
-            command: "my-agent",
-            args: ["acp"],
-            env: { MY_AGENT_HOME: "/tmp/my-agent" },
-          },
-        ],
+        sharedSkillRoots: {
+          user: [".agents/skills"],
+          project: [".agents/skills"],
+        },
       },
       managedEnvFile: {},
       targetConfig,
     });
 
-    expect(targetConfig.customAcpAgents).toEqual([
-      {
-        id: "my-agent",
-        displayName: "My Agent",
-        command: "my-agent",
-        args: ["acp"],
-        env: { MY_AGENT_HOME: "/tmp/my-agent" },
-      },
-    ]);
-  });
-
-  it("restores base custom ACP agents when the key is removed", () => {
-    const baseConfig = createRuntimeConfig();
-    const targetConfig = createRuntimeConfig();
-
-    applyBbAppManagedConfig({
-      baseConfig,
-      managedConfig: {
-        customAcpAgents: [
-          {
-            id: "my-agent",
-            displayName: "My Agent",
-            command: "my-agent",
-            args: [],
-            env: {},
-          },
-        ],
-      },
-      managedEnvFile: {},
-      targetConfig,
+    expect(targetConfig.sharedSkillRoots).toEqual({
+      user: [".agents/skills"],
+      project: [".agents/skills"],
     });
-    applyBbAppManagedConfig({
-      baseConfig,
-      managedConfig: {},
-      managedEnvFile: {},
-      targetConfig,
-    });
-
-    expect(targetConfig.customAcpAgents).toEqual([]);
   });
 
   it("restores base custom models when the key is removed", () => {
@@ -270,6 +232,24 @@ describe("bb-app managed config", () => {
     ).toThrow(/BB_INFERENCE/u);
   });
 
+  it("rejects invalid inference fallback model config", () => {
+    const baseConfig = createRuntimeConfig();
+    const targetConfig = createRuntimeConfig();
+
+    expect(() =>
+      applyBbAppManagedConfig({
+        baseConfig,
+        managedConfig: {
+          config: {
+            BB_INFERENCE_FALLBACK: "gpt-5.4-mini",
+          },
+        },
+        managedEnvFile: {},
+        targetConfig,
+      }),
+    ).toThrow(/BB_INFERENCE_FALLBACK/u);
+  });
+
   it("reloads config file changes and notifies clients", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-managed-config-"));
     const socket = createMockHubSocket();
@@ -288,12 +268,20 @@ describe("bb-app managed config", () => {
 
     try {
       writeFileSync(
+        formatBbAppConfigPath(dataDir),
+        `${JSON.stringify({
+          config: { BB_INFERENCE_FALLBACK: "codex/gpt-5.4-mini" },
+        })}\n`,
+        "utf8",
+      );
+      writeFileSync(
         formatBbAppEnvPath(dataDir),
         `${JSON.stringify({ env: { OPENAI_API_KEY: "live-openai-key" } })}\n`,
         "utf8",
       );
 
       await reloader.reload({ notify: true });
+      expect(config.inferenceFallbackModel).toBe("codex/gpt-5.4-mini");
       expect(config.openAiApiKey).toBe("live-openai-key");
       expect(
         socket.messages.some((message) => message.includes("config-changed")),
@@ -304,7 +292,7 @@ describe("bb-app managed config", () => {
     }
   });
 
-  it("reloads mixed valid and invalid custom ACP agents with per-entry warnings and notification", async () => {
+  it("reloads a config that still carries deprecated ACP agents, with per-entry warnings and notification", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-managed-config-"));
     const socket = createMockHubSocket();
     const config = {
@@ -337,20 +325,15 @@ describe("bb-app managed config", () => {
               command: "bad-agent",
             },
           ],
+          customModels: [{ providerId: "codex", model: "gpt-5.5-codex" }],
         })}\n`,
         "utf8",
       );
 
       await reloader.reload({ notify: true });
 
-      expect(config.customAcpAgents).toEqual([
-        {
-          id: "valid-agent",
-          displayName: "Valid Agent",
-          command: "valid-agent",
-          args: [],
-          env: {},
-        },
+      expect(config.customModels).toEqual([
+        { providerId: "codex", model: "gpt-5.5-codex" },
       ]);
       expect(logger.warnings()).toEqual([
         expect.objectContaining({

@@ -1,11 +1,11 @@
 ---
 name: secrets
-description: Securely request API keys, access tokens, passwords, webhook secrets, or other credentials from the user and write them to a dotenv file without exposing their values to the agent.
+description: "Request user-supplied credentials securely into a dotenv file without exposing their values to the agent."
 ---
 
 # Request secrets securely
 
-Use `bb secret request` whenever work needs a credential. Do not ask the user to paste a secret into chat.
+Use `bb secret request` when the user needs to supply a credential. Do not ask the user to paste a secret into chat.
 
 Batch every currently known variable into one request. Inspect documentation or `.env.example` to identify variable names, but do not read or print an existing secret-bearing env file.
 
@@ -21,4 +21,4 @@ Always provide the exact `--write-env` destination, a concise purpose, and one s
 
 After success, trust the command's path and added/updated/unchanged counts. Never verify by running `cat`, `sed`, `env`, or another command that would reveal the completed file.
 
-If the command reports duplicate dotenv assignments, fix the file structure without reading values and rerun the request. If it reports repeated write conflicts, rerun the same request; do not ask the user to paste values. Under the workspace sandbox (Accept Edits / Approve for me), provider loopback policy may require escalation approval for plugin CLI commands; use Full Access when that access must be unrestricted.
+If the command reports duplicate dotenv assignments, fix the file structure without reading values and rerun the request. If it reports repeated write conflicts, rerun the same request; do not ask the user to paste values. Under the workspace sandbox (Accept Edits / Approve for me), Claude's macOS sandbox permits the loopback access plugin CLI commands need; Linux and other provider sandboxes may still require escalation approval.

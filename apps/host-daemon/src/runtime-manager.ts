@@ -13,12 +13,11 @@ import type {
   PendingInteractionCreate,
   PendingInteractionResolution,
   ThreadEvent,
-  WorkspaceProvisionType,
 } from "@bb/domain";
-import { turnScope } from "@bb/domain";
+import { threadScope, turnScope } from "@bb/domain";
 import type {
   HostDaemonActiveThread,
-  HostDaemonEnvironmentChange,
+  HostDaemonContributedEnvEntry,
   HostDaemonLoadedEnvironment,
   HostDaemonInjectedSkillSource,
 } from "@bb/host-daemon-contract";
@@ -39,13 +38,21 @@ import {
   stageInjectedSkillSources,
   type InjectedSkillsLogger,
 } from "./injected-skills.js";
-import { reconnectProvisionArgs } from "./workspace-provision-target.js";
+import {
+  createProviderInstallationGate,
+  PROVIDER_INSTALLATION_GATE_TTL_MS,
+  type ProviderInstallationGate,
+} from "./provider-installation-gate.js";
 import type { FetchSkillTree } from "./skill-trees.js";
+import { userExecutableProcessOptions } from "./user-executable-env.js";
+import { runSetupScript } from "./environment-lifecycle-script.js";
+import { runInSerialLane } from "./serial-lane.js";
 
 type StopWatching = () => void | Promise<void>;
 
 const STOP_WATCHING: StopWatching = () => undefined;
 const PROVIDER_MAINTENANCE_WORKSPACE_DIR = "provider-maintenance-workspace";
+const PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS = 60_000;
 const PROVIDER_PROCESS_EXIT_DETAIL_MAX_LENGTH = 4000;
 
 interface RuntimeSkillConfig {
@@ -59,12 +66,6 @@ interface CreateEntryArgs extends Omit<
 > {
   provisionSignal: AbortSignal;
   skillConfig: RuntimeSkillConfig | null;
-}
-
-interface ApplyExistingEnvironmentProvisionArgs {
-  entry: RuntimeEntry;
-  provision: ProvisionWorkspaceArgs | undefined;
-  signal: AbortSignal;
 }
 
 interface EnsureCompatibleEntryArgs {
@@ -85,15 +86,6 @@ interface SkillCatalogConflictErrorArgs {
   requestedCatalogHash: string;
 }
 
-/**
- * Internal invariant guard: thrown when an environment's runtime must be
- * replaced to pick up a changed injected skill catalog while it has active
- * work (active threads or open terminals) and the requesting command targets
- * no thread. No production caller can reach this — only thread commands
- * (thread.start, turn.submit) resolve with injected skill sources, and they
- * always pass a targetThreadId, which reuses the busy runtime and defers the
- * refresh instead. Reaching this error indicates a daemon bug.
- */
 export class SkillCatalogConflictError extends Error {
   constructor(args: SkillCatalogConflictErrorArgs) {
     super(
@@ -134,21 +126,13 @@ export interface RuntimeEntry {
   environmentId: string;
   runtime: AgentRuntime;
   skillCatalogHash: string | null;
-  /**
-   * Log-throttle state only: the last stale requested catalog hash this entry
-   * warned about, so the deferral warn fires once per requested catalog
-   * instead of on every command while the runtime stays busy. It never drives
-   * the deferred refresh — every thread command re-stages and re-compares the
-   * catalog.
-   */
   lastWarnedStaleSkillCatalogHash: string | null;
-  stopWatchingStatus: StopWatching;
   workspace: HostWorkspace;
   path: string;
   terminals: Set<string>;
 }
 
-export interface InjectedSkillsChangedNotification {
+interface InjectedSkillsChangedNotification {
   changedPaths: string[];
   sourceType: InjectedSkillsObservedChange["sourceType"];
 }
@@ -156,30 +140,22 @@ export interface InjectedSkillsChangedNotification {
 export interface EnsureEnvironmentArgs {
   environmentId: string;
   injectedSkillSources?: readonly HostDaemonInjectedSkillSource[];
-  personalWorkspaceRoot?: string;
-  /**
-   * The thread the requesting command targets; set by thread commands that
-   * resolve with injected skill sources (thread.start, turn.submit). When
-   * set, a busy runtime is reused even when its injected skill catalog is
-   * stale, instead of failing the command and dropping the thread's message;
-   * the catalog refresh is deferred to the next launch on an idle
-   * environment.
-   */
+  setupScriptTimeoutMs?: number | null;
+  setupContributedEnv?: readonly HostDaemonContributedEnvEntry[];
   targetThreadId?: string;
   workspacePath?: string;
-  workspaceProvisionType?: WorkspaceProvisionType;
   provision?: ProvisionWorkspaceArgs;
 }
 
-export interface CancelEnvironmentProvisionArgs {
+interface CancelEnvironmentProvisionArgs {
   environmentId: string;
 }
 
-export interface CancelEnvironmentProvisionResult {
+interface CancelEnvironmentProvisionResult {
   aborted: boolean;
 }
 
-export interface RefreshEnvironmentWorkspaceArgs {
+interface RefreshEnvironmentWorkspaceArgs {
   environmentId: string;
   provision: ProvisionWorkspaceArgs;
   workspacePath: string;
@@ -196,16 +172,17 @@ export interface RuntimeManagerOptions {
   provisionWorkspace?: (
     options: ProvisionWorkspaceArgs,
   ) => Promise<HostWorkspace>;
+  providerInstallationGateTtlMs?: number;
+  providerMaintenanceIdleTimeoutMs?: number;
   shellEnv?: AgentRuntimeOptions["shellEnv"];
+  applyMachineEnvironment?: (
+    shell: NonNullable<AgentRuntimeOptions["shellEnv"]>,
+  ) => NonNullable<AgentRuntimeOptions["shellEnv"]>;
   onEvent?: (args: { environmentId: string; event: ThreadEvent }) => void;
   threadStorageRootPath?: string | null;
   onInjectedSkillsChanged?: (args: InjectedSkillsChangedNotification) => void;
   onDataDirSkillsWatchError?: (args: {
     error: DataDirSkillsWatchError;
-  }) => void;
-  onWorkspaceStatusChanged?: (args: {
-    changeKinds: HostDaemonEnvironmentChange[];
-    environmentId: string;
   }) => void;
   onInteractiveRequest?: (
     request: PendingInteractionCreate,
@@ -220,12 +197,20 @@ export interface RuntimeManagerReapIdleProviderSessionsArgs {
   nowMs: number;
 }
 
-export interface RuntimeManagerReapedIdleProviderSession extends ReapedIdleProviderSession {
+interface RuntimeManagerReapedIdleProviderSession extends ReapedIdleProviderSession {
   environmentId: string;
 }
 
 export interface RuntimeManagerReapIdleProviderSessionsResult {
   reapedSessions: RuntimeManagerReapedIdleProviderSession[];
+}
+
+type ReleaseThreadActiveTurnPolicy = "interrupt" | "keep";
+
+interface ReleaseThreadFromOtherEnvironmentsResult {
+  activeTurnEnvironmentIds: string[];
+  providerCheckpointId: string | null;
+  releasedEnvironmentIds: string[];
 }
 
 interface RuntimeWorkspaceWriteRootsArgs {
@@ -243,11 +228,6 @@ interface PendingProviderMaintenanceRuntime {
   promise: Promise<AgentRuntime>;
 }
 
-interface RunCancellableEnvironmentProvisionArgs {
-  environmentId: string;
-  work: (signal: AbortSignal) => Promise<void>;
-}
-
 function shellEnvEquals(
   left: NonNullable<AgentRuntimeOptions["shellEnv"]>,
   right: NonNullable<AgentRuntimeOptions["shellEnv"]>,
@@ -263,7 +243,15 @@ function shellEnvEquals(
 function providerProcessEnvFromShellEnv(
   shellEnv: NonNullable<AgentRuntimeOptions["shellEnv"]>,
 ): Record<string, string> | null {
-  return shellEnv.PATH ? { PATH: shellEnv.PATH } : null;
+  const env: Record<string, string> = {};
+  if (shellEnv.PATH) {
+    env.PATH = shellEnv.PATH;
+  }
+  const recordDir = process.env.BB_PROVIDER_BRIDGE_RECORD_DIR;
+  if (recordDir) {
+    env.BB_PROVIDER_BRIDGE_RECORD_DIR = recordDir;
+  }
+  return Object.keys(env).length > 0 ? env : null;
 }
 
 export class RuntimeManager {
@@ -273,6 +261,7 @@ export class RuntimeManager {
   private baseShellEnv;
   private readonly entries = new Map<string, RuntimeEntry>();
   private readonly pendingEntries = new Map<string, Promise<RuntimeEntry>>();
+  private readonly pendingCatalogHashes = new Map<string, string>();
   private readonly pendingEnvironmentProvisions = new Map<
     string,
     PendingEnvironmentProvision
@@ -285,11 +274,19 @@ export class RuntimeManager {
     string,
     Map<string, number>
   >();
+  private readonly inFlightThreadCommandCompletionsByEnvironmentId = new Map<
+    string,
+    Map<string, Set<Promise<void>>>
+  >();
+  private readonly threadControlTails = new Map<string, Promise<void>>();
   private providerMaintenanceRuntime: AgentRuntime | null = null;
   private pendingProviderMaintenanceRuntime: PendingProviderMaintenanceRuntime | null =
     null;
   private providerMaintenanceRuntimeGeneration = 0;
-  private managedShellEnv: NonNullable<AgentRuntimeOptions["shellEnv"]> = {};
+  private providerMaintenanceActiveRequests = 0;
+  private providerMaintenanceIdleTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  readonly providerInstallationGate: ProviderInstallationGate;
   private stopWatchingDataDirSkillsRoot: StopWatching = STOP_WATCHING;
 
   constructor(private readonly options: RuntimeManagerOptions = {}) {
@@ -297,6 +294,11 @@ export class RuntimeManager {
     this.hostWatcher = options.hostWatcher;
     this.provisionWorkspace = options.provisionWorkspace ?? provisionWorkspace;
     this.baseShellEnv = { ...(options.shellEnv ?? {}) };
+    this.providerInstallationGate = createProviderInstallationGate({
+      ttlMs:
+        options.providerInstallationGateTtlMs ??
+        PROVIDER_INSTALLATION_GATE_TTL_MS,
+    });
     this.ensureDataDirSkillsWatcher();
   }
 
@@ -305,9 +307,6 @@ export class RuntimeManager {
   ): string[] {
     const roots = [...args.workspaceRoots];
     if (args.threadStorageRootPath) {
-      // Provider runtimes are environment-scoped and may host multiple threads.
-      // BB_THREAD_STORAGE still points agents at their own thread subdirectory;
-      // this root lets workspace-write sandboxes mutate that path.
       roots.push(args.threadStorageRootPath);
     }
     return [...new Set(roots)];
@@ -331,6 +330,93 @@ export class RuntimeManager {
     return undefined;
   }
 
+  private enqueueThreadControl<T>(
+    threadId: string,
+    work: () => T | PromiseLike<T>,
+  ): Promise<T> {
+    return runInSerialLane(this.threadControlTails, threadId, work);
+  }
+
+  async releaseThreadFromOtherEnvironments(args: {
+    activeTurn: ReleaseThreadActiveTurnPolicy;
+    environmentId: string;
+    threadId: string;
+  }): Promise<ReleaseThreadFromOtherEnvironmentsResult> {
+    await this.waitForThreadCommandsInOtherEnvironments(args);
+    return this.enqueueThreadControl(args.threadId, () =>
+      this.releaseThreadFromOtherEnvironmentsOnce(args),
+    );
+  }
+
+  private async waitForThreadCommandsInOtherEnvironments(args: {
+    environmentId: string;
+    threadId: string;
+  }): Promise<void> {
+    for (;;) {
+      const inFlightOldCommands = [
+        ...this.inFlightThreadCommandCompletionsByEnvironmentId.entries(),
+      ].flatMap(([environmentId, commandsByThreadId]) =>
+        environmentId === args.environmentId
+          ? []
+          : [...(commandsByThreadId.get(args.threadId) ?? [])],
+      );
+      if (inFlightOldCommands.length === 0) {
+        return;
+      }
+      await Promise.all(inFlightOldCommands);
+    }
+  }
+
+  private async releaseThreadFromOtherEnvironmentsOnce(args: {
+    activeTurn: ReleaseThreadActiveTurnPolicy;
+    environmentId: string;
+    threadId: string;
+  }): Promise<ReleaseThreadFromOtherEnvironmentsResult> {
+    const staleEntries = [...this.entries.values()].filter(
+      (entry) =>
+        entry.environmentId !== args.environmentId &&
+        entry.runtime.hasThread(args.threadId),
+    );
+    const keptEntries =
+      args.activeTurn === "interrupt"
+        ? []
+        : staleEntries.filter(
+            (entry) => entry.runtime.getActiveTurnId(args.threadId) !== null,
+          );
+    const releasedEntries = staleEntries.filter(
+      (entry) => !keptEntries.includes(entry),
+    );
+
+    const stopResults = await Promise.all(
+      releasedEntries.map((entry) =>
+        entry.runtime.stopThread({ threadId: args.threadId }),
+      ),
+    );
+    const providerCheckpointIds = new Set(
+      stopResults.flatMap((result) =>
+        result.providerCheckpointId === null
+          ? []
+          : [result.providerCheckpointId],
+      ),
+    );
+    return {
+      activeTurnEnvironmentIds: keptEntries.map((entry) => entry.environmentId),
+      providerCheckpointId:
+        providerCheckpointIds.size === 1
+          ? (providerCheckpointIds.values().next().value ?? null)
+          : null,
+      releasedEnvironmentIds: releasedEntries.map(
+        (entry) => entry.environmentId,
+      ),
+    };
+  }
+
+  listThreadOwnerEntries(threadId: string): RuntimeEntry[] {
+    return [...this.entries.values()].filter((entry) =>
+      entry.runtime.hasThread(threadId),
+    );
+  }
+
   markTerminalActive(environmentId: string, terminalId: string): void {
     this.entries.get(environmentId)?.terminals.add(terminalId);
   }
@@ -339,56 +425,84 @@ export class RuntimeManager {
     this.entries.get(environmentId)?.terminals.delete(terminalId);
   }
 
-  /**
-   * Keeps an environment runtime alive while a thread command is preparing a
-   * start or submit. Runtime turn state becomes active only after the provider
-   * accepts the command, so it cannot by itself protect that short interval
-   * from a concurrent shell-environment refresh.
-   */
-  retainEnvironmentForThreadCommand(
+  async retainEnvironmentForThreadCommand(
     environmentId: string,
     threadId: string,
-  ): () => void {
-    const commandsByThreadId =
-      this.inFlightThreadCommandsByEnvironmentId.get(environmentId) ??
-      new Map<string, number>();
-    commandsByThreadId.set(
-      threadId,
-      (commandsByThreadId.get(threadId) ?? 0) + 1,
-    );
-    this.inFlightThreadCommandsByEnvironmentId.set(
-      environmentId,
-      commandsByThreadId,
-    );
+  ): Promise<() => void> {
+    return this.enqueueThreadControl(threadId, () => {
+      const commandsByThreadId =
+        this.inFlightThreadCommandsByEnvironmentId.get(environmentId) ??
+        new Map<string, number>();
+      commandsByThreadId.set(
+        threadId,
+        (commandsByThreadId.get(threadId) ?? 0) + 1,
+      );
+      this.inFlightThreadCommandsByEnvironmentId.set(
+        environmentId,
+        commandsByThreadId,
+      );
 
-    let released = false;
-    return () => {
-      if (released) {
-        return;
-      }
-      released = true;
+      let resolveCompletion!: () => void;
+      const completion = new Promise<void>((resolve) => {
+        resolveCompletion = resolve;
+      });
+      const completionsByThreadId =
+        this.inFlightThreadCommandCompletionsByEnvironmentId.get(
+          environmentId,
+        ) ?? new Map<string, Set<Promise<void>>>();
+      const completions =
+        completionsByThreadId.get(threadId) ?? new Set<Promise<void>>();
+      completions.add(completion);
+      completionsByThreadId.set(threadId, completions);
+      this.inFlightThreadCommandCompletionsByEnvironmentId.set(
+        environmentId,
+        completionsByThreadId,
+      );
 
-      const activeCommands =
-        this.inFlightThreadCommandsByEnvironmentId.get(environmentId);
-      if (!activeCommands) {
-        return;
-      }
-      const count = activeCommands.get(threadId) ?? 0;
-      if (count <= 1) {
-        activeCommands.delete(threadId);
-      } else {
-        activeCommands.set(threadId, count - 1);
-      }
-      if (activeCommands.size === 0) {
-        this.inFlightThreadCommandsByEnvironmentId.delete(environmentId);
-      }
-    };
+      let released = false;
+      return () => {
+        if (released) {
+          return;
+        }
+        released = true;
+
+        const activeCommands =
+          this.inFlightThreadCommandsByEnvironmentId.get(environmentId);
+        if (activeCommands) {
+          const count = activeCommands.get(threadId) ?? 0;
+          if (count <= 1) {
+            activeCommands.delete(threadId);
+          } else {
+            activeCommands.set(threadId, count - 1);
+          }
+          if (activeCommands.size === 0) {
+            this.inFlightThreadCommandsByEnvironmentId.delete(environmentId);
+          }
+        }
+
+        const activeCompletions =
+          this.inFlightThreadCommandCompletionsByEnvironmentId.get(
+            environmentId,
+          );
+        const threadCompletions = activeCompletions?.get(threadId);
+        threadCompletions?.delete(completion);
+        if (threadCompletions?.size === 0) {
+          activeCompletions?.delete(threadId);
+        }
+        if (activeCompletions?.size === 0) {
+          this.inFlightThreadCommandCompletionsByEnvironmentId.delete(
+            environmentId,
+          );
+        }
+        resolveCompletion();
+      };
+    });
   }
 
   listActiveThreads(): HostDaemonActiveThread[] {
     const activeThreads: HostDaemonActiveThread[] = [];
     for (const entry of this.entries.values()) {
-      for (const threadId of entry.runtime.getActiveThreadIds()) {
+      for (const threadId of entry.runtime.getLiveThreadIds()) {
         activeThreads.push({
           threadId,
         });
@@ -408,7 +522,16 @@ export class RuntimeManager {
   ): Promise<RuntimeManagerReapIdleProviderSessionsResult> {
     const reapedSessions: RuntimeManagerReapedIdleProviderSession[] = [];
     for (const entry of this.entries.values()) {
-      const result = await entry.runtime.reapIdleProviderSessions(args);
+      const result = await entry.runtime.reapIdleProviderSessions({
+        ...args,
+        runThreadExclusive: (threadId, work) =>
+          this.enqueueThreadControl(threadId, () => {
+            if (this.entryHasInFlightThreadCommand(entry, threadId)) {
+              return null;
+            }
+            return work();
+          }),
+      });
       for (const session of result.reapedSessions) {
         reapedSessions.push({
           ...session,
@@ -420,10 +543,11 @@ export class RuntimeManager {
   }
 
   getShellEnv(): NonNullable<AgentRuntimeOptions["shellEnv"]> {
-    return {
-      ...this.baseShellEnv,
-      ...this.managedShellEnv,
-    };
+    return (
+      this.options.applyMachineEnvironment?.(this.baseShellEnv) ?? {
+        ...this.baseShellEnv,
+      }
+    );
   }
 
   async replaceBaseShellEnv(
@@ -434,6 +558,7 @@ export class RuntimeManager {
     }
 
     this.baseShellEnv = { ...shellEnv };
+    this.providerInstallationGate.clear();
     await this.shutdownProviderMaintenanceRuntime();
     await this.evictIdleRuntimeEntries();
   }
@@ -467,16 +592,10 @@ export class RuntimeManager {
     });
   }
 
-  /**
-   * Background tasks outlive their turn, so an entry with no active turn can
-   * still be running a workflow or a backgrounded command inside its provider
-   * process. Shutting that runtime down would kill them, so they count as
-   * active work.
-   */
   private entryHasActiveRuntimeWork(entry: RuntimeEntry): boolean {
     return (
       entry.terminals.size > 0 ||
-      entry.runtime.getActiveThreadIds().length > 0 ||
+      entry.runtime.getLiveThreadIds().length > 0 ||
       entry.runtime.hasOpenBackgroundWork()
     );
   }
@@ -496,6 +615,17 @@ export class RuntimeManager {
     );
   }
 
+  private entryHasInFlightThreadCommand(
+    entry: RuntimeEntry,
+    threadId: string,
+  ): boolean {
+    return (
+      this.inFlightThreadCommandsByEnvironmentId
+        .get(entry.environmentId)
+        ?.has(threadId) ?? false
+    );
+  }
+
   private entryHasActiveEnvironmentWork(entry: RuntimeEntry): boolean {
     return (
       this.entryHasActiveRuntimeWork(entry) ||
@@ -503,12 +633,6 @@ export class RuntimeManager {
     );
   }
 
-  /**
-   * Removes staged skill catalog directories no loaded entry references.
-   * `pendingCatalogHashes` names catalogs that are about to become active but
-   * are not yet registered in `entries` — e.g. the replacement catalog during
-   * a runtime swap — so the cleanup does not delete a just-staged directory.
-   */
   private async cleanupUnusedInjectedSkillStagingDirs(
     pendingCatalogHashes: readonly string[],
   ): Promise<void> {
@@ -520,6 +644,7 @@ export class RuntimeManager {
         dataDir: this.options.dataDir,
         keepCatalogHashes: [
           ...pendingCatalogHashes,
+          ...this.pendingCatalogHashes.values(),
           ...[...this.entries.values()].flatMap((entry) =>
             entry.skillCatalogHash === null ? [] : [entry.skillCatalogHash],
           ),
@@ -554,7 +679,6 @@ export class RuntimeManager {
     }
 
     this.entries.delete(args.entry.environmentId);
-    await this.stopWatchingStatus(args.entry);
     await args.entry.runtime.shutdown();
     await this.cleanupUnusedInjectedSkillStagingDirs([
       args.skillConfig.catalogHash,
@@ -573,13 +697,6 @@ export class RuntimeManager {
       return args.entry;
     }
 
-    // A thread command must not force a catalog swap while the runtime is
-    // busy: replacement would kill in-flight work, and failing the command
-    // would drop the thread's message — an agent can trigger this against its
-    // own thread by installing a skill mid-turn, and an open terminal would
-    // otherwise pin every thread in the environment into the failure. Reuse
-    // the busy runtime with its stale catalog and defer the refresh to the
-    // next launch on an idle environment.
     if (
       args.targetThreadId !== undefined &&
       (this.entryHasActiveRuntimeWork(args.entry) ||
@@ -614,18 +731,8 @@ export class RuntimeManager {
     return null;
   }
 
-  replaceManagedShellEnv(
-    shellEnv: NonNullable<AgentRuntimeOptions["shellEnv"]>,
-  ): void {
-    this.managedShellEnv = { ...shellEnv };
-  }
-
-  /**
-   * Tears down the resident provider-maintenance runtime so the next caller
-   * gets a fresh one. In-flight maintenance RPCs fail with "Runtime shutting
-   * down" and are expected to retry; callers refetch after invalidation.
-   */
   async invalidateProviderMaintenanceRuntime(): Promise<void> {
+    this.providerInstallationGate.clear();
     try {
       await this.shutdownProviderMaintenanceRuntime();
     } catch (error) {
@@ -637,6 +744,7 @@ export class RuntimeManager {
   }
 
   private async shutdownProviderMaintenanceRuntime(): Promise<void> {
+    this.clearProviderMaintenanceIdleTimer();
     const existingRuntime = this.providerMaintenanceRuntime;
     const pendingRuntime = this.pendingProviderMaintenanceRuntime;
     this.providerMaintenanceRuntimeGeneration += 1;
@@ -661,25 +769,49 @@ export class RuntimeManager {
     );
   }
 
+  private clearProviderMaintenanceIdleTimer(): void {
+    if (this.providerMaintenanceIdleTimer === null) return;
+    clearTimeout(this.providerMaintenanceIdleTimer);
+    this.providerMaintenanceIdleTimer = null;
+  }
+
+  private scheduleProviderMaintenanceIdleShutdown(): void {
+    this.clearProviderMaintenanceIdleTimer();
+    if (
+      this.providerMaintenanceActiveRequests > 0 ||
+      (this.providerMaintenanceRuntime === null &&
+        this.pendingProviderMaintenanceRuntime === null)
+    ) {
+      return;
+    }
+
+    const timeoutMs =
+      this.options.providerMaintenanceIdleTimeoutMs ??
+      PROVIDER_MAINTENANCE_IDLE_TIMEOUT_MS;
+    this.providerMaintenanceIdleTimer = setTimeout(() => {
+      this.providerMaintenanceIdleTimer = null;
+      if (this.providerMaintenanceActiveRequests > 0) return;
+      void this.shutdownProviderMaintenanceRuntime().catch((error) => {
+        this.options.logger?.warn(
+          { err: error },
+          "Failed to shut down idle provider maintenance runtime",
+        );
+      });
+    }, timeoutMs);
+    this.providerMaintenanceIdleTimer.unref();
+  }
+
   private async evictIdleRuntimeEntries(): Promise<void> {
     const idleEntries = [...this.entries.values()].filter(
       (entry) => !this.entryHasActiveEnvironmentWork(entry),
     );
 
     for (const entry of idleEntries) {
-      await this.stopWatchingStatus(entry);
       this.entries.delete(entry.environmentId);
     }
 
     await Promise.all(idleEntries.map((entry) => entry.runtime.shutdown()));
     await this.cleanupUnusedInjectedSkillStagingDirs([]);
-  }
-
-  async openWorkspace(path: string): Promise<HostWorkspace> {
-    return this.provisionWorkspace({
-      workspaceProvisionType: "unmanaged",
-      path,
-    });
   }
 
   async ensureProviderMaintenanceRuntime(args: {
@@ -718,19 +850,27 @@ export class RuntimeManager {
     return promise;
   }
 
+  async withProviderMaintenanceRuntime<TResult>(
+    args: { dataDir: string },
+    request: (runtime: AgentRuntime) => Promise<TResult>,
+  ): Promise<TResult> {
+    this.clearProviderMaintenanceIdleTimer();
+    this.providerMaintenanceActiveRequests += 1;
+    try {
+      const runtime = await this.ensureProviderMaintenanceRuntime(args);
+      return await request(runtime);
+    } finally {
+      this.providerMaintenanceActiveRequests -= 1;
+      if (this.providerMaintenanceActiveRequests === 0) {
+        this.scheduleProviderMaintenanceIdleShutdown();
+      }
+    }
+  }
+
   async ensureEnvironment(args: EnsureEnvironmentArgs): Promise<RuntimeEntry> {
     const skillConfig = await this.resolveRuntimeSkillConfig(args);
     const existing = this.entries.get(args.environmentId);
     if (existing) {
-      await this.runCancellableEnvironmentProvision({
-        environmentId: args.environmentId,
-        work: (signal) =>
-          this.applyExistingEnvironmentProvision({
-            entry: existing,
-            provision: args.provision,
-            signal,
-          }),
-      });
       const compatible = await this.ensureCompatibleEntry({
         entry: existing,
         skillConfig,
@@ -775,6 +915,7 @@ export class RuntimeManager {
       })
       .finally(() => {
         this.pendingEntries.delete(args.environmentId);
+        this.pendingCatalogHashes.delete(args.environmentId);
         this.clearPendingEnvironmentProvision(
           args.environmentId,
           pendingProvision,
@@ -782,6 +923,12 @@ export class RuntimeManager {
       });
     pendingProvision.done = creation;
     this.pendingEntries.set(args.environmentId, creation);
+    if (skillConfig !== null) {
+      this.pendingCatalogHashes.set(
+        args.environmentId,
+        skillConfig.catalogHash,
+      );
+    }
 
     return creation;
   }
@@ -813,7 +960,7 @@ export class RuntimeManager {
       );
     }
 
-    const workspace = await this.provisionWorkspace(args.provision);
+    const workspace = await this.provisionHostWorkspace(args.provision);
     if (workspace.path !== args.workspacePath) {
       throw new Error(
         `Workspace refresh for ${args.environmentId} returned ${workspace.path}, not ${args.workspacePath}`,
@@ -842,27 +989,6 @@ export class RuntimeManager {
     return { aborted: true };
   }
 
-  private async runCancellableEnvironmentProvision(
-    args: RunCancellableEnvironmentProvisionArgs,
-  ): Promise<void> {
-    const existing = this.pendingEnvironmentProvisions.get(args.environmentId);
-    if (existing) {
-      await existing.done;
-      return;
-    }
-
-    const pending = this.createPendingEnvironmentProvision(args.environmentId);
-    const done = Promise.resolve().then(() =>
-      args.work(pending.abortController.signal),
-    );
-    pending.done = done;
-    try {
-      return await done;
-    } finally {
-      this.clearPendingEnvironmentProvision(args.environmentId, pending);
-    }
-  }
-
   private createPendingEnvironmentProvision(
     environmentId: string,
   ): PendingEnvironmentProvision {
@@ -883,45 +1009,9 @@ export class RuntimeManager {
     }
   }
 
-  private async applyExistingEnvironmentProvision(
-    args: ApplyExistingEnvironmentProvisionArgs,
-  ): Promise<void> {
-    if (
-      args.provision?.workspaceProvisionType !== "unmanaged" ||
-      !args.provision.checkout
-    ) {
-      return;
-    }
-    if (args.provision.path !== args.entry.path) {
-      throw new Error(
-        `Cannot reprovision existing environment ${args.entry.environmentId} at a different path`,
-      );
-    }
-
-    await this.provisionWorkspace({ ...args.provision, signal: args.signal });
-    this.options.onWorkspaceStatusChanged?.({
-      environmentId: args.entry.environmentId,
-      changeKinds: ["work-status-changed", "git-refs-changed"],
-    });
-  }
-
-  async destroyEnvironment(environmentId: string): Promise<void> {
-    const existing = this.entries.get(environmentId);
-    const pending = this.pendingEntries.get(environmentId);
-    const entry = existing ?? (pending ? await pending : undefined);
-
-    if (!entry) {
-      return;
-    }
-
-    this.entries.delete(environmentId);
-    await this.stopWatchingStatus(entry);
-    await entry.runtime.shutdown();
-    await entry.workspace.destroy();
-    await this.cleanupUnusedInjectedSkillStagingDirs([]);
-  }
-
-  async forgetEnvironment(environmentId: string): Promise<void> {
+  private async shutDownEntry(
+    environmentId: string,
+  ): Promise<RuntimeEntry | undefined> {
     const existing = this.entries.get(environmentId);
     const pending = this.pendingEntries.get(environmentId);
     let entry = existing;
@@ -934,49 +1024,20 @@ export class RuntimeManager {
     }
 
     if (!entry) {
-      return;
+      return undefined;
     }
 
     this.entries.delete(environmentId);
-    await this.stopWatchingStatus(entry);
     await entry.runtime.shutdown();
-    await this.cleanupUnusedInjectedSkillStagingDirs([]);
+    return entry;
   }
 
-  async evictIdleEnvironments(): Promise<string[]> {
-    // A pending environment creation is still active work. If we evict around
-    // it, the creation can resolve immediately after this sweep and resurrect
-    // an idle runtime entry that missed the eviction pass.
-    if (this.pendingEntries.size > 0) {
-      return [];
+  async forgetEnvironment(environmentId: string): Promise<void> {
+    const entry = await this.shutDownEntry(environmentId);
+    if (!entry) {
+      return;
     }
-
-    const idleEntries = [...this.entries.values()].filter(
-      (entry) => !this.entryHasActiveEnvironmentWork(entry),
-    );
-
-    for (const entry of idleEntries) {
-      await this.stopWatchingStatus(entry);
-      this.entries.delete(entry.environmentId);
-    }
-
-    const shutdownResults = await Promise.allSettled(
-      idleEntries.map(async (entry) => {
-        await entry.runtime.shutdown();
-        return entry.environmentId;
-      }),
-    );
-    const firstRejected = shutdownResults.find(
-      (result) => result.status === "rejected",
-    );
-    if (firstRejected && firstRejected.status === "rejected") {
-      throw firstRejected.reason;
-    }
-
     await this.cleanupUnusedInjectedSkillStagingDirs([]);
-    return shutdownResults.flatMap((result) =>
-      result.status === "fulfilled" ? [result.value] : [],
-    );
   }
 
   async shutdownAll(): Promise<void> {
@@ -984,19 +1045,13 @@ export class RuntimeManager {
     for (const pending of this.pendingEntries.values()) {
       try {
         entries.push(await pending);
-      } catch {
-        // Ignore failed provisions during shutdown
-      }
+      } catch {}
     }
     this.entries.clear();
     this.pendingEntries.clear();
 
     for (const entry of entries) {
-      await this.stopWatchingStatus(entry);
       await entry.runtime.shutdown();
-      // Do NOT call workspace.destroy() — the server owns managed workspace
-      // lifecycle via explicit environment.destroy commands. Daemon shutdown
-      // should only release in-memory state and stop provider processes.
     }
     await this.shutdownProviderMaintenanceRuntime();
     await this.stopWatchingDataDirSkillsRoot();
@@ -1004,13 +1059,6 @@ export class RuntimeManager {
     await this.cleanupUnusedInjectedSkillStagingDirs([]);
   }
 
-  /**
-   * Synthesizes failure events for threads that were mid-turn when their
-   * provider process died, from the runtime's final per-thread snapshot.
-   * Threads without an active turn need no synthesized events: in-flight
-   * RPCs fail through the command result path, and idle resident threads
-   * simply resume on their next turn.
-   */
   private buildUnexpectedProviderExitEvents(
     info: AgentRuntimeProcessExitInfo,
   ): ThreadEvent[] {
@@ -1019,7 +1067,21 @@ export class RuntimeManager {
     const events: ThreadEvent[] = [];
 
     for (const thread of info.threads) {
-      if (thread.activeTurnId === null || thread.providerThreadId === null) {
+      if (thread.activeTurnId === null) {
+        if (thread.pendingTurnStart) {
+          events.push({
+            type: "system/error",
+            threadId: thread.threadId,
+            scope: threadScope(),
+            code: "provider_process_exited",
+            message,
+            ...(detail ? { detail } : {}),
+          });
+        }
+        continue;
+      }
+
+      if (thread.providerThreadId === null) {
         continue;
       }
 
@@ -1094,16 +1156,7 @@ export class RuntimeManager {
   private async createEntry(args: CreateEntryArgs): Promise<RuntimeEntry> {
     const provision =
       args.provision ??
-      (args.workspacePath
-        ? reconnectProvisionArgs({
-            environmentId: args.environmentId,
-            ...(args.personalWorkspaceRoot !== undefined
-              ? { personalWorkspaceRoot: args.personalWorkspaceRoot }
-              : {}),
-            workspacePath: args.workspacePath,
-            workspaceProvisionType: args.workspaceProvisionType ?? "unmanaged",
-          })
-        : null);
+      (args.workspacePath ? { path: args.workspacePath } : null);
 
     if (!provision) {
       throw new Error(
@@ -1111,12 +1164,19 @@ export class RuntimeManager {
       );
     }
 
-    const setupPath = this.getShellEnv().PATH;
-    const workspace = await this.provisionWorkspace({
+    if (args.setupScriptTimeoutMs != null) {
+      await runSetupScript({
+        workspacePath: provision.path,
+        timeoutMs: args.setupScriptTimeoutMs,
+        contributedEnv: args.setupContributedEnv,
+        shellPath: this.getShellEnv().PATH,
+        signal: args.provisionSignal,
+        onProgress: provision.onProgress,
+      });
+    }
+
+    const workspace = await this.provisionHostWorkspace({
       ...provision,
-      ...(provision.workspaceProvisionType === "managed-worktree" && setupPath
-        ? { setupPath }
-        : {}),
       signal: args.provisionSignal,
     });
     const workspaceWriteRoots =
@@ -1150,6 +1210,19 @@ export class RuntimeManager {
         })),
       onInteractiveRequest: this.options.onInteractiveRequest,
       onStderr: this.options.onStderr,
+      onProviderRecovery: (hint) => {
+        this.options.logger?.debug(
+          {
+            environmentId: args.environmentId,
+            providerId: hint.providerId,
+            threadId: hint.threadId,
+            kind: hint.kind,
+            retryable: hint.retryable,
+            message: hint.message,
+          },
+          "Provider bridge raised a recovery hint",
+        );
+      },
       onProcessExit: (info) => {
         if (!info.expected) {
           for (const event of this.buildUnexpectedProviderExitEvents(info)) {
@@ -1176,17 +1249,19 @@ export class RuntimeManager {
       runtime,
       skillCatalogHash: args.skillConfig?.catalogHash ?? null,
       lastWarnedStaleSkillCatalogHash: null,
-      stopWatchingStatus: STOP_WATCHING,
       terminals: new Set<string>(),
       workspace,
       path: workspace.path,
     };
   }
 
-  private async stopWatchingStatus(entry: RuntimeEntry): Promise<void> {
-    const stopWatchingStatus = entry.stopWatchingStatus;
-    entry.stopWatchingStatus = STOP_WATCHING;
-    await stopWatchingStatus();
+  private provisionHostWorkspace(
+    provision: ProvisionWorkspaceArgs,
+  ): Promise<HostWorkspace> {
+    return this.provisionWorkspace({
+      ...provision,
+      ...userExecutableProcessOptions(this.getShellEnv()),
+    });
   }
 
   private ensureDataDirSkillsWatcher(): void {

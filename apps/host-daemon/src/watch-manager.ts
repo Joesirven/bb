@@ -1,6 +1,5 @@
 import type { DiscoveredWorkspaceProperties } from "@bb/domain";
 import {
-  getPersonalWorkspaceRoot,
   provisionWorkspace,
   type HostWorkspace,
   type ProvisionWorkspaceArgs,
@@ -17,7 +16,7 @@ import type {
   WorkspaceStatusWatchChangeKind,
   WorkspaceWatchError,
 } from "@bb/host-watcher";
-import { reconnectProvisionArgsFromWorkspaceContext } from "./workspace-provision-target.js";
+import { userExecutableProcessOptions } from "./user-executable-env.js";
 
 type StopWatching = () => void | Promise<void>;
 
@@ -50,12 +49,12 @@ interface RefreshWorkspaceArgs {
 }
 
 export interface WatchManagerOptions {
-  dataDir?: string;
   hostWatcher?: HostWatcher;
   provisionWorkspace?: (
     options: ProvisionWorkspaceArgs,
   ) => Promise<HostWorkspace>;
   refreshWorkspace?: (args: RefreshWorkspaceArgs) => Promise<HostWorkspace>;
+  shellEnv?: () => NodeJS.ProcessEnv;
   threadStorageRootPath?: string | null;
   onThreadStorageChanged?: (args: {
     environmentId: string;
@@ -89,12 +88,6 @@ function workspaceWatchKindsIncludeLocalState(
   );
 }
 
-function workspaceWatchKindsIncludeSharedRefs(
-  changeKinds: readonly WorkspaceStatusWatchChangeKind[],
-): boolean {
-  return changeKinds.includes("shared-git-refs-changed");
-}
-
 function sameWorkspaceTarget(
   current: HostDaemonWatchSetWorkspaceTarget,
   next: HostDaemonWatchSetWorkspaceTarget,
@@ -102,9 +95,7 @@ function sameWorkspaceTarget(
   return (
     current.environmentId === next.environmentId &&
     current.workspaceContext.workspacePath ===
-      next.workspaceContext.workspacePath &&
-    current.workspaceContext.workspaceProvisionType ===
-      next.workspaceContext.workspaceProvisionType
+      next.workspaceContext.workspacePath
   );
 }
 
@@ -123,11 +114,15 @@ export class WatchManager {
 
   constructor(private readonly options: WatchManagerOptions = {}) {
     this.hostWatcher = options.hostWatcher;
-    this.provisionWorkspace = options.provisionWorkspace ?? provisionWorkspace;
+    const provision = options.provisionWorkspace ?? provisionWorkspace;
+    this.provisionWorkspace = (args: ProvisionWorkspaceArgs) =>
+      provision({
+        ...args,
+        ...userExecutableProcessOptions(options.shellEnv?.() ?? {}),
+      });
     this.refreshWorkspace =
       options.refreshWorkspace ??
-      ((args: RefreshWorkspaceArgs) =>
-        this.provisionWorkspace(args.provision));
+      ((args: RefreshWorkspaceArgs) => this.provisionWorkspace(args.provision));
   }
 
   async replaceWatchSet(watchSet: HostDaemonWatchSet): Promise<void> {
@@ -231,26 +226,21 @@ export class WatchManager {
     }
 
     try {
-      const workspace = await this.provisionWorkspace(
-        reconnectProvisionArgsFromWorkspaceContext({
-          environmentId: target.environmentId,
-          ...(this.options.dataDir
-            ? {
-                personalWorkspaceRoot: getPersonalWorkspaceRoot(
-                  this.options.dataDir,
-                ),
-              }
-            : {}),
-          workspaceContext: target.workspaceContext,
-        }),
-      );
-      const watchState = await this.createWorkspaceWatchState(workspace);
+      const workspace = await this.provisionWorkspace({
+        path: target.workspaceContext.workspacePath,
+      });
       const entry: WorkspaceWatchEntry = {
         stopWatchingStatus: STOP_WATCHING,
         target,
-        watchState,
+        watchState: {
+          lastLocalFingerprint: null,
+          lastSharedRefsFingerprint: null,
+          pendingKinds: new Set(),
+          processing: null,
+        },
         workspace,
       };
+      this.workspaceEntries.set(target.environmentId, entry);
       entry.stopWatchingStatus = this.hostWatcher.watchWorkspace({
         environmentId: target.environmentId,
         workspacePath: workspace.path,
@@ -260,12 +250,19 @@ export class WatchManager {
             entry,
           });
         },
+        onReady: () => {
+          this.queueWorkspaceWatchChange({
+            changeKinds: ["workspace-content-changed"],
+            entry,
+          });
+        },
         onWatchError: (error) => {
           this.options.onWorkspaceStatusWatchError?.({ error });
         },
       });
-      this.workspaceEntries.set(target.environmentId, entry);
+      void this.initializeWorkspaceWatchFingerprints(entry);
     } catch (error) {
+      this.workspaceEntries.delete(target.environmentId);
       this.options.onWorkspaceStatusWatchError?.({
         error: {
           environmentId: target.environmentId,
@@ -280,36 +277,46 @@ export class WatchManager {
     }
   }
 
-  private async createWorkspaceWatchState(
-    workspace: HostWorkspace,
-  ): Promise<WorkspaceWatchState> {
-    if (!workspace.isGitRepo) {
-      return {
-        lastLocalFingerprint: null,
-        lastSharedRefsFingerprint: null,
-        pendingKinds: new Set(),
-        processing: null,
-      };
+  private async initializeWorkspaceWatchFingerprints(
+    entry: WorkspaceWatchEntry,
+  ): Promise<void> {
+    if (!entry.workspace.isGitRepo) {
+      return;
     }
-
-    const [lastLocalFingerprint, lastSharedRefsFingerprint] = await Promise.all(
-      [
-        workspace.getLocalStateFingerprint(),
-        workspace.getSharedGitRefsFingerprint(),
-      ],
-    );
-    return {
-      lastLocalFingerprint,
-      lastSharedRefsFingerprint,
-      pendingKinds: new Set(),
-      processing: null,
-    };
+    try {
+      const [lastLocalFingerprint, lastSharedRefsFingerprint] =
+        await Promise.all([
+          entry.workspace.getLocalStateFingerprint(),
+          entry.workspace.getSharedGitRefsFingerprint(),
+        ]);
+      if (this.workspaceEntries.get(entry.target.environmentId) !== entry) {
+        return;
+      }
+      entry.watchState.lastLocalFingerprint = lastLocalFingerprint;
+      entry.watchState.lastSharedRefsFingerprint = lastSharedRefsFingerprint;
+    } catch (error) {
+      if (this.workspaceEntries.get(entry.target.environmentId) !== entry) {
+        return;
+      }
+      this.reportWorkspaceWatchError(entry, error);
+    }
   }
 
   private queueWorkspaceWatchChange(args: {
     changeKinds: readonly WorkspaceStatusWatchChangeKind[];
     entry: WorkspaceWatchEntry;
   }): void {
+    if (
+      this.workspaceEntries.get(args.entry.target.environmentId) !== args.entry
+    ) {
+      return;
+    }
+    if (args.changeKinds.includes("workspace-content-changed")) {
+      this.options.onWorkspaceStatusChanged?.({
+        changeKinds: ["work-status-changed"],
+        environmentId: args.entry.target.environmentId,
+      });
+    }
     for (const changeKind of args.changeKinds) {
       args.entry.watchState.pendingKinds.add(changeKind);
     }
@@ -348,22 +355,13 @@ export class WatchManager {
         ) {
           await this.refreshGitWorkspaceMetadata(args.entry);
         }
-        // A real workspace file event must reach live content consumers even
-        // when the git-status summary is unchanged. For example, replacing one
-        // line with another repeatedly produces the same path/status/numstat
-        // fingerprint, but open file previews and diffs still need to refetch.
         const workspaceContentChanged = pendingKinds.includes(
           "workspace-content-changed",
         );
-        if (!args.entry.workspace.isGitRepo) {
-          if (workspaceContentChanged) {
-            changeKinds.push("work-status-changed");
-          }
-        } else {
+        if (args.entry.workspace.isGitRepo && !workspaceContentChanged) {
           const nextLocalFingerprint =
             await args.entry.workspace.getLocalStateFingerprint();
           if (
-            workspaceContentChanged ||
             args.entry.watchState.lastLocalFingerprint !== nextLocalFingerprint
           ) {
             args.entry.watchState.lastLocalFingerprint = nextLocalFingerprint;
@@ -373,7 +371,7 @@ export class WatchManager {
       }
       if (
         args.entry.workspace.isGitRepo &&
-        workspaceWatchKindsIncludeSharedRefs(pendingKinds)
+        pendingKinds.includes("shared-git-refs-changed")
       ) {
         const nextSharedRefsFingerprint =
           await args.entry.workspace.getSharedGitRefsFingerprint();
@@ -394,18 +392,25 @@ export class WatchManager {
         environmentId: args.entry.target.environmentId,
       });
     } catch (error) {
-      this.options.onWorkspaceStatusWatchError?.({
-        error: {
-          environmentId: args.entry.target.environmentId,
-          kind: "workspace-watch-error",
-          message:
-            error instanceof Error
-              ? toErrorMessage(error)
-              : "Unknown workspace watch error",
-          rootPath: args.entry.target.workspaceContext.workspacePath,
-        },
-      });
+      this.reportWorkspaceWatchError(args.entry, error);
     }
+  }
+
+  private reportWorkspaceWatchError(
+    entry: WorkspaceWatchEntry,
+    error: unknown,
+  ): void {
+    this.options.onWorkspaceStatusWatchError?.({
+      error: {
+        environmentId: entry.target.environmentId,
+        kind: "workspace-watch-error",
+        message:
+          error instanceof Error
+            ? toErrorMessage(error)
+            : "Unknown workspace watch error",
+        rootPath: entry.target.workspaceContext.workspacePath,
+      },
+    });
   }
 
   private async refreshGitWorkspaceMetadata(
@@ -414,17 +419,7 @@ export class WatchManager {
     if (entry.workspace.isGitRepo) {
       return;
     }
-    const provision = reconnectProvisionArgsFromWorkspaceContext({
-      environmentId: entry.target.environmentId,
-      ...(this.options.dataDir
-        ? {
-            personalWorkspaceRoot: getPersonalWorkspaceRoot(
-              this.options.dataDir,
-            ),
-          }
-        : {}),
-      workspaceContext: entry.target.workspaceContext,
-    });
+    const provision = { path: entry.target.workspaceContext.workspacePath };
     const workspace = await this.refreshWorkspace({
       environmentId: entry.target.environmentId,
       provision,

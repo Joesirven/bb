@@ -1,18 +1,28 @@
 import fs from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import type { AgentRuntime, AgentRuntimeOptions } from "@bb/agent-runtime";
 import {
+  threadScope,
   turnScope,
   type PendingInteractionCreate,
   type ToolCallRequest,
 } from "@bb/domain";
 import {
+  hostDaemonEventBatchRequestSchema,
   hostDaemonInteractiveInterruptRequestSchema,
   type HostDaemonInteractiveRequestResponse,
+  type HostDaemonContributedEnvEntry,
 } from "@bb/host-daemon-contract";
 import type { HostWatcher } from "@bb/host-watcher";
+import { createDeferredPromise } from "@bb/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  DISPATCH_TEST_BRIDGE_LAUNCH,
+  DISPATCH_TEST_ARTIFACT_BYTES,
+  dispatchTestRuntimeBridgeLaunch,
+} from "../test/command/dispatch-helpers.js";
 import {
   createHostDaemonApp,
   startIdleProviderSessionReaper,
@@ -26,6 +36,7 @@ import type {
 import type { FetchFn } from "./server-client.js";
 import type { CreateReconnectingWebSocket } from "./server-connection.js";
 import type { ReconnectingWebSocketLike } from "./server-connection-support.js";
+import { MACHINE_SUSPENSION_MARKER } from "./suspension-marker.js";
 
 interface RecordedFetchRequest {
   body: string | null;
@@ -39,6 +50,8 @@ interface FetchRecorder {
 }
 
 interface CreateFetchRecorderArgs {
+  machineEnvironment?: HostDaemonContributedEnvEntry[];
+  onToolCallSignal?: (signal: AbortSignal | null | undefined) => void;
   inactiveSessionOnFirstEventPost?: boolean;
   interactiveRequestError?: Error;
   interactiveRequestResponse?: HostDaemonInteractiveRequestResponse;
@@ -52,15 +65,10 @@ interface RuntimeOptionsRef {
 
 interface HostDaemonAppFixture {
   app: HostDaemonApp;
+  dataDir: string;
   fetchRecorder: FetchRecorder;
   logger: ReturnType<typeof createLogger>;
   runtimeOptions: RuntimeOptionsRef;
-}
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  reject(error: Error): void;
-  resolve(value: T): void;
 }
 
 type StartIdleProviderSessionReaperArgsForTest = Parameters<
@@ -76,23 +84,6 @@ function createLogger() {
     warn: vi.fn(),
     error: vi.fn(),
   } satisfies HostDaemonLogger;
-}
-
-function createDeferred<T>(): Deferred<T> {
-  let resolveFn: ((value: T) => void) | null = null;
-  let rejectFn: ((error: Error) => void) | null = null;
-  const promise = new Promise<T>((resolve, reject) => {
-    resolveFn = resolve;
-    rejectFn = reject;
-  });
-  if (!resolveFn || !rejectFn) {
-    throw new Error("Failed to create deferred promise");
-  }
-  return {
-    promise,
-    reject: rejectFn,
-    resolve: resolveFn,
-  };
 }
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -137,6 +128,8 @@ function createFetchRecorder(
     };
     requests.push(request);
 
+    if (url.pathname === "/internal/session/tool-call")
+      args.onToolCallSignal?.(init?.signal);
     if (url.pathname === "/internal/session/open") {
       const sessionId =
         args.sessionIds?.[sessionOpenCount] ??
@@ -146,6 +139,10 @@ function createFetchRecorder(
       return Response.json(
         {
           sessionId,
+          machineEnvironment: {
+            revision: 0,
+            entries: args.machineEnvironment ?? [],
+          },
           heartbeatIntervalMs: 30000,
           leaseTimeoutMs: 90000,
           retiredEnvironmentIds: args.retiredEnvironmentIds ?? [],
@@ -189,6 +186,17 @@ function createFetchRecorder(
       });
     }
 
+    if (
+      /^\/internal\/plugins\/[^/]+\/host\/[a-f0-9]{64}$/u.test(url.pathname)
+    ) {
+      return new Response(new Uint8Array(DISPATCH_TEST_ARTIFACT_BYTES), {
+        status: 200,
+        headers: {
+          "content-length": String(DISPATCH_TEST_ARTIFACT_BYTES.byteLength),
+        },
+      });
+    }
+
     return new Response(`Unhandled test request: ${url.pathname}`, {
       status: 500,
     });
@@ -200,7 +208,9 @@ function createFetchRecorder(
   };
 }
 
-function createOpeningWebSocket(): CreateReconnectingWebSocket {
+function createOpeningWebSocket(
+  onCreate?: (socket: ReconnectingWebSocketLike) => void,
+): CreateReconnectingWebSocket {
   return (urlProvider) => {
     let readyState = 0;
     const socket: ReconnectingWebSocketLike = {
@@ -229,6 +239,7 @@ function createOpeningWebSocket(): CreateReconnectingWebSocket {
       socket.onclose?.({ code: 1000, reason: "test-reconnect" });
       void openSocket();
     });
+    onCreate?.(socket);
     void openSocket();
     return socket;
   };
@@ -240,6 +251,10 @@ function createFakeRuntime(): AgentRuntime {
     async startThread() {
       return { providerThreadId: "provider-thread-app-test" };
     },
+    async prepareThreadRewind() {
+      return { providerThreadId: "provider-thread-rewind-app-test" };
+    },
+    async discardThreadRewind() {},
     async resumeThread() {
       return { providerThreadId: "provider-thread-app-test" };
     },
@@ -247,7 +262,9 @@ function createFakeRuntime(): AgentRuntime {
     async steerTurn() {
       return { status: "steered" };
     },
-    async stopThread() {},
+    async stopThread() {
+      return { providerCheckpointId: null };
+    },
     async clearThreadGoal() {
       return { cleared: true };
     },
@@ -259,6 +276,18 @@ function createFakeRuntime(): AgentRuntime {
         models: [],
         selectedOnlyModels: [],
       };
+    },
+    async providerHealth() {
+      return { supported: false as const };
+    },
+    async providerUsage() {
+      return { supported: false as const };
+    },
+    async providerInstallationStatus() {
+      throw new Error("Unexpected provider installation status call");
+    },
+    async providerInstallationRun() {
+      throw new Error("Unexpected provider installation run call");
     },
     listRunningProviders() {
       return [];
@@ -278,7 +307,7 @@ function createFakeRuntime(): AgentRuntime {
     hasThread() {
       return false;
     },
-    getActiveThreadIds() {
+    getLiveThreadIds() {
       return [];
     },
     hasOpenBackgroundWork() {
@@ -335,9 +364,9 @@ function createToolCallRequest(): ToolCallRequest {
 }
 
 async function settleReaperPromiseChain(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  for (let index = 0; index < 8; index += 1) {
+    await Promise.resolve();
+  }
 }
 
 afterEach(async () => {
@@ -352,7 +381,11 @@ afterEach(async () => {
 
 async function createAppFixture(
   args: CreateFetchRecorderArgs = {},
-  options: { closeMachineAuthProxy?: () => Promise<void> } = {},
+  options: {
+    closeMachineAuthProxy?: () => Promise<void>;
+    createWebSocket?: CreateReconnectingWebSocket;
+    exitProcess?: (code: number) => void;
+  } = {},
 ): Promise<HostDaemonAppFixture> {
   const dataDir = await makeTempDir("bb-host-daemon-app-test-");
   const fetchRecorder = createFetchRecorder(args);
@@ -362,7 +395,6 @@ async function createAppFixture(
     dataDir,
     serverUrl: "http://127.0.0.1:3334",
     hostKey: "host-key-app-test",
-    hostType: "persistent",
     hostId: "host-app-test",
     hostName: "App Test Host",
     instanceId: "instance-app-test",
@@ -374,7 +406,8 @@ async function createAppFixture(
       return createFakeRuntime();
     },
     fetchFn: fetchRecorder.fetchFn,
-    createWebSocket: createOpeningWebSocket(),
+    createWebSocket: options.createWebSocket ?? createOpeningWebSocket(),
+    ...(options.exitProcess ? { exitProcess: options.exitProcess } : {}),
     ...(options.closeMachineAuthProxy
       ? { closeMachineAuthProxy: options.closeMachineAuthProxy }
       : {}),
@@ -382,6 +415,7 @@ async function createAppFixture(
 
   return {
     app,
+    dataDir,
     fetchRecorder,
     logger,
     runtimeOptions,
@@ -389,11 +423,92 @@ async function createAppFixture(
 }
 
 describe("createHostDaemonApp", () => {
+  it("installs machine variables into the daemon and child processes before work, then removes overrides live", async () => {
+    vi.stubEnv("MACHINE_DAEMON_TEST", "original");
+    let socket: ReconnectingWebSocketLike | undefined;
+    const { app } = await createAppFixture(
+      {
+        machineEnvironment: [
+          {
+            name: "MACHINE_DAEMON_TEST",
+            value: "configured",
+            source: { core: "machine-environment" },
+            reason: "test",
+          },
+        ],
+      },
+      {
+        createWebSocket: createOpeningWebSocket((created) => {
+          socket = created;
+        }),
+      },
+    );
+    const readChild = () =>
+      execFileSync(
+        process.execPath,
+        ["-e", "process.stdout.write(process.env.MACHINE_DAEMON_TEST)"],
+        { encoding: "utf8" },
+      );
+    try {
+      await app.daemon.start();
+      expect(process.env.MACHINE_DAEMON_TEST).toBe("configured");
+      expect(readChild()).toBe("configured");
+      await app.runtimeManager.replaceBaseShellEnv({
+        MACHINE_DAEMON_TEST: "stale-shell",
+      });
+      expect(app.runtimeManager.getShellEnv().MACHINE_DAEMON_TEST).toBe(
+        "configured",
+      );
+      if (!socket) throw new Error("Expected daemon socket");
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "machine-environment.replace",
+          environment: { revision: 1, entries: [] },
+        }),
+      });
+      expect(process.env.MACHINE_DAEMON_TEST).toBe("original");
+      expect(readChild()).toBe("original");
+      expect(app.runtimeManager.getShellEnv()).not.toHaveProperty(
+        "MACHINE_DAEMON_TEST",
+      );
+    } finally {
+      await app.daemon.shutdown("test", 0);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("acknowledges machine shutdown, cleans up, and exits", async () => {
+    let socket: ReconnectingWebSocketLike | undefined;
+    const exitProcess = vi.fn();
+    const { app, dataDir } = await createAppFixture(
+      {},
+      {
+        createWebSocket: createOpeningWebSocket((created) => {
+          socket = created;
+        }),
+        exitProcess,
+      },
+    );
+    await app.daemon.start();
+    if (socket === undefined) throw new Error("Expected daemon socket");
+
+    socket.onmessage?.({ data: JSON.stringify({ type: "machine.shutdown" }) });
+    await app.daemon.waitUntilStopped();
+
+    await expect(
+      fs.access(path.join(dataDir, MACHINE_SUSPENSION_MARKER)),
+    ).resolves.toBeUndefined();
+    expect(socket.send).toHaveBeenCalledWith(
+      JSON.stringify({ type: "machine.shutdown-ack" }),
+    );
+    expect(exitProcess).toHaveBeenCalledWith(0);
+  });
+
   it("closes the machine authentication proxy during daemon shutdown", async () => {
     const closeMachineAuthProxy = vi.fn(async () => undefined);
     const { app } = await createAppFixture({}, { closeMachineAuthProxy });
 
-    await app.daemon.shutdown("test");
+    await app.daemon.shutdown("test", 0);
 
     expect(closeMachineAuthProxy).toHaveBeenCalledTimes(1);
   });
@@ -424,7 +539,6 @@ describe("createHostDaemonApp", () => {
       dataDir,
       serverUrl: "http://127.0.0.1:3334",
       hostKey: "host-key-app-test",
-      hostType: "persistent",
       hostId: "host-app-test",
       hostName: "App Test Host",
       instanceId: "instance-app-test",
@@ -450,6 +564,7 @@ describe("createHostDaemonApp", () => {
         command: {
           type: "provider.list_models",
           providerId: "cursor",
+          bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
         },
       });
 
@@ -472,7 +587,12 @@ describe("createHostDaemonApp", () => {
           },
         }),
       );
-      expect(listModels).toHaveBeenCalledWith({ providerId: "cursor" });
+      expect(listModels).toHaveBeenCalledWith({
+        providerId: "cursor",
+        bridgeLaunch: {
+          ...dispatchTestRuntimeBridgeLaunch(dataDir),
+        },
+      });
 
       await expect(
         app.router.handleOnlineRpcRequest({
@@ -481,6 +601,7 @@ describe("createHostDaemonApp", () => {
           command: {
             type: "provider.list_models",
             providerId: "cursor",
+            bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
         }),
       ).resolves.toMatchObject({
@@ -489,7 +610,7 @@ describe("createHostDaemonApp", () => {
       expect(resolveRuntimeShellEnv).toHaveBeenCalledTimes(1);
       expect(listModels).toHaveBeenCalledTimes(2);
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -519,7 +640,6 @@ describe("createHostDaemonApp", () => {
       dataDir,
       serverUrl: "http://127.0.0.1:3334",
       hostKey: "host-key-app-test",
-      hostType: "persistent",
       hostId: "host-app-test",
       hostName: "App Test Host",
       instanceId: "instance-app-test",
@@ -549,6 +669,7 @@ describe("createHostDaemonApp", () => {
           command: {
             type: "provider.list_models",
             providerId: "codex",
+            bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
           },
         }),
       ).resolves.toMatchObject({
@@ -564,14 +685,14 @@ describe("createHostDaemonApp", () => {
         }),
       );
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 
   it("runs the idle provider session reaper on a non-overlapping interval", async () => {
     const logger = createLogger();
     const firstReap =
-      createDeferred<RuntimeManagerReapIdleProviderSessionsResult>();
+      createDeferredPromise<RuntimeManagerReapIdleProviderSessionsResult>();
     const failure = new Error("reaper failed");
     const queuedReaps: Array<
       () => Promise<RuntimeManagerReapIdleProviderSessionsResult>
@@ -630,6 +751,7 @@ describe("createHostDaemonApp", () => {
     expect(timer.unref).toHaveBeenCalledTimes(1);
 
     triggerTick();
+    await settleReaperPromiseChain();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(1);
     expect(reapIdleProviderSessions).toHaveBeenNthCalledWith(1, {
       idleForMs: 1_800_000,
@@ -721,7 +843,7 @@ describe("createHostDaemonApp", () => {
         "Server reported inactive daemon session; reconnecting",
       );
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -747,7 +869,6 @@ describe("createHostDaemonApp", () => {
       dataDir,
       serverUrl: "http://127.0.0.1:3334",
       hostKey: "host-key-retired-env",
-      hostType: "persistent",
       hostId: "host-retired-env",
       hostName: "Retired Environment Host",
       instanceId: "instance-retired-env",
@@ -776,10 +897,11 @@ describe("createHostDaemonApp", () => {
         .filter((request) => request.pathname === "/internal/session/open")
         .map((request) => JSON.parse(request.body ?? "{}"));
       expect(openSessionBody[0]).toMatchObject({
+        localApiPort: null,
         loadedEnvironments: [{ environmentId: "env-app-retired" }],
       });
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -804,6 +926,7 @@ describe("createHostDaemonApp", () => {
           {
             threadId: "thr_provider_exit_log",
             activeTurnId: null,
+            pendingTurnStart: false,
             providerThreadId: null,
           },
         ],
@@ -824,7 +947,75 @@ describe("createHostDaemonApp", () => {
         "Unexpected provider process exited with stderr",
       );
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
+  it("posts a failure event when a provider exits before turn/started", async () => {
+    const { app, fetchRecorder, runtimeOptions } = await createAppFixture();
+    try {
+      const workspacePath = await makeTempDir(
+        "bb-host-daemon-app-pending-turn-exit-",
+      );
+      await app.connection.start();
+      await app.runtimeManager.ensureEnvironment({
+        environmentId: "env-app-pending-turn-exit",
+        workspacePath,
+      });
+      const options = runtimeOptions.current;
+      if (!options?.onProcessExit) {
+        throw new Error("Expected process exit callback to be captured");
+      }
+
+      options.onProcessExit({
+        providerId: "claude-code",
+        threads: [
+          {
+            threadId: "thr_pending_turn_exit",
+            activeTurnId: null,
+            pendingTurnStart: true,
+            providerThreadId: "provider-pending-turn-exit",
+          },
+        ],
+        code: 1,
+        expected: false,
+        signal: null,
+        stderr: null,
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          fetchRecorder.requests.filter(
+            (request) => request.pathname === "/internal/session/events",
+          ),
+        ).toHaveLength(1);
+      });
+      const eventRequest = fetchRecorder.requests.find(
+        (request) => request.pathname === "/internal/session/events",
+      );
+      const payload = hostDaemonEventBatchRequestSchema.parse(
+        JSON.parse(eventRequest?.body ?? "{}"),
+      );
+      expect(payload).toEqual({
+        sessionId: "session-app-test",
+        eventGroups: [
+          {
+            threadId: "thr_pending_turn_exit",
+            events: [
+              {
+                type: "system/error",
+                threadId: "thr_pending_turn_exit",
+                scope: threadScope(),
+                code: "provider_process_exited",
+                message:
+                  'Provider "claude-code" exited unexpectedly with code 1',
+              },
+            ],
+          },
+        ],
+      });
+    } finally {
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -862,6 +1053,7 @@ describe("createHostDaemonApp", () => {
           {
             threadId: request.threadId,
             activeTurnId: request.turnId,
+            pendingTurnStart: false,
             providerThreadId: request.providerThreadId,
           },
         ],
@@ -898,7 +1090,34 @@ describe("createHostDaemonApp", () => {
         reason: 'Provider "codex" exited while awaiting user interaction',
       });
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
+  it("forwards the runtime cancellation signal through the daemon tool callback", async () => {
+    let signal: AbortSignal | null | undefined;
+    const { app, runtimeOptions } = await createAppFixture({
+      onToolCallSignal: (value) => {
+        signal = value;
+      },
+    });
+    try {
+      const workspacePath = await makeTempDir("bb-host-daemon-app-abort-");
+      await app.runtimeManager.ensureEnvironment({
+        environmentId: "env-abort",
+        workspacePath,
+      });
+      await app.connection.start();
+      const controller = new AbortController();
+      const callback = runtimeOptions.current?.onToolCall;
+      if (!callback) throw new Error("Tool callback missing");
+      await expect(
+        callback(createToolCallRequest(), controller.signal),
+      ).rejects.toThrow("Failed to call tool");
+      controller.abort();
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -933,7 +1152,7 @@ describe("createHostDaemonApp", () => {
         "Failed to forward dynamic tool call to server",
       );
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -973,7 +1192,7 @@ describe("createHostDaemonApp", () => {
         "Failed to forward interactive provider request to server",
       );
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 
@@ -1021,7 +1240,7 @@ describe("createHostDaemonApp", () => {
         "Failed to forward interactive provider request to server",
       );
     } finally {
-      await app.daemon.shutdown("test");
+      await app.daemon.shutdown("test", 0);
     }
   });
 });

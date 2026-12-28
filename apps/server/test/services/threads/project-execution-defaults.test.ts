@@ -9,10 +9,12 @@ import {
   seedHostSession,
   seedProjectWithSource,
   seedThread,
+  seedThreadIdentity,
   seedTurnStarted,
 } from "../../helpers/seed.js";
 import { textInput } from "../../helpers/prompt-input.js";
 import { withTestHarness } from "../../helpers/test-app.js";
+import { installFakeGitWorktreeProvider } from "../../helpers/environment-provider.js";
 
 describe("project execution defaults persistence", () => {
   it("does not overwrite project defaults when an app thread reuses an existing environment", async () => {
@@ -29,8 +31,6 @@ describe("project execution defaults persistence", () => {
         path: "/tmp/reuse-defaults-environment",
       });
 
-      // Seed a known default — anything that mutates this table during
-      // submission would be visible by comparing to this baseline.
       upsertProjectExecutionDefaults(harness.db, {
         projectId: project.id,
         providerId: "codex",
@@ -42,7 +42,6 @@ describe("project execution defaults persistence", () => {
 
       await createThreadFromRequest(harness.deps, {
         origin: "app",
-        childOrigin: null,
         startedOnBehalfOf: null,
         projectId: project.id,
         providerId: "codex",
@@ -88,7 +87,6 @@ describe("project execution defaults persistence", () => {
 
       await createThreadFromRequest(harness.deps, {
         origin: "app",
-        childOrigin: null,
         startedOnBehalfOf: null,
         projectId: project.id,
         providerId: "codex",
@@ -104,9 +102,6 @@ describe("project execution defaults persistence", () => {
         },
       });
 
-      // Sanity: host-mode submissions still update project defaults — proves
-      // the reuse-only carve-out above isn't accidentally turning the whole
-      // persistence path off.
       expect(
         getProjectExecutionDefaults(harness.db, {
           projectId: project.id,
@@ -123,8 +118,9 @@ describe("project execution defaults persistence", () => {
 
   it("does not overwrite project defaults for a fork/side-chat child spawn", async () => {
     await withTestHarness(async (harness) => {
+      installFakeGitWorktreeProvider();
       const { host } = seedHostSession(harness.deps, {
-        id: "host-child-origin-defaults",
+        id: "host-origin-kind-defaults",
       });
       const { project } = seedProjectWithSource(harness.deps, {
         hostId: host.id,
@@ -132,16 +128,20 @@ describe("project execution defaults persistence", () => {
       const parentEnvironment = seedEnvironment(harness.deps, {
         hostId: host.id,
         projectId: project.id,
-        path: "/tmp/child-origin-defaults-source",
+        path: "/tmp/origin-kind-defaults-source",
       });
       const parentThread = seedThread(harness.deps, {
         projectId: project.id,
         environmentId: parentEnvironment.id,
       });
+      seedThreadIdentity(harness.deps, {
+        threadId: parentThread.id,
+        providerThreadId: "provider-origin-kind-defaults-source",
+      });
       seedTurnStarted(harness.deps, {
         threadId: parentThread.id,
-        turnId: "turn-child-origin-defaults-source",
-        providerThreadId: "provider-child-origin-defaults-source",
+        turnId: "turn-origin-kind-defaults-source",
+        providerThreadId: "provider-origin-kind-defaults-source",
       });
 
       upsertProjectExecutionDefaults(harness.db, {
@@ -153,11 +153,9 @@ describe("project execution defaults persistence", () => {
         serviceTier: "default",
       });
 
-      // A fork (a side chat, say) inherits a model the user never picked in
-      // the composer; creating it must not reshape the project's defaults.
       await createThreadFromRequest(harness.deps, {
         origin: "app",
-        childOrigin: "fork",
+        originKind: "fork",
         startedOnBehalfOf: null,
         parentThreadId: parentThread.id,
         projectId: project.id,

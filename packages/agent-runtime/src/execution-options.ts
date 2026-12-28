@@ -1,14 +1,10 @@
-import type { ProviderAdapter } from "./provider-adapter.js";
-import type {
-  AgentRuntimeExecutionOptions,
-  AgentRuntimeSkillRoot,
-} from "./types.js";
+import type { BridgeProtocolAdapter } from "./bridge-protocol-adapter.js";
+import type { AgentRuntimeExecutionOptions } from "./types.js";
 import type { ProviderExecutionContext } from "./provider-adapter.js";
-import { DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG } from "@bb/domain";
-import { resolveAdapterPermissionPolicy } from "./shared/permission-policy.js";
+import type { RuntimePermissionPolicy } from "@bb/domain";
 
 interface AssertProviderSupportsExecutionOptionsArgs {
-  adapter: ProviderAdapter;
+  adapter: BridgeProtocolAdapter;
   options: AgentRuntimeExecutionOptions;
   providerId: string;
 }
@@ -17,12 +13,6 @@ interface ToProviderExecutionContextArgs {
   envVars: Record<string, string>;
   execOpts: AgentRuntimeExecutionOptions;
   instructions: string | undefined;
-  skillRoots?: readonly AgentRuntimeSkillRoot[];
-}
-
-interface SameExecutionSettingsArgs {
-  left: AgentRuntimeExecutionOptions;
-  right: AgentRuntimeExecutionOptions;
 }
 
 export function assertProviderSupportsExecutionOptions(
@@ -39,7 +29,7 @@ export function assertProviderSupportsExecutionOptions(
   }
 
   if (
-    !args.adapter.capabilities.supportedPermissionModes.includes(
+    !args.adapter.capabilities.permissionModes.includes(
       args.options.permissionMode,
     )
   ) {
@@ -47,67 +37,22 @@ export function assertProviderSupportsExecutionOptions(
       `Provider "${args.providerId}" does not support permission mode "${args.options.permissionMode}".`,
     );
   }
-
-  if (
-    args.options.claudeCodePermissionMode !== undefined &&
-    args.providerId !== "claude-code"
-  ) {
-    throw new Error(
-      `Provider "${args.providerId}" does not support Claude Code permission mode overrides.`,
-    );
-  }
-}
-
-export function sameExecutionSettings(
-  args: SameExecutionSettingsArgs,
-): boolean {
-  const leftMockCliTraffic =
-    args.left.claudeCodeMockCliTraffic ??
-    DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG;
-  const rightMockCliTraffic =
-    args.right.claudeCodeMockCliTraffic ??
-    DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG;
-  return (
-    args.left.model === args.right.model &&
-    args.left.serviceTier === args.right.serviceTier &&
-    args.left.reasoningLevel === args.right.reasoningLevel &&
-    args.left.workflowsEnabled === args.right.workflowsEnabled &&
-    args.left.memoryEnabled === args.right.memoryEnabled &&
-    args.left.providerSubagentsEnabled ===
-      args.right.providerSubagentsEnabled &&
-    args.left.claudeCodePermissionMode ===
-      args.right.claudeCodePermissionMode &&
-    leftMockCliTraffic.enabled === rightMockCliTraffic.enabled &&
-    leftMockCliTraffic.endpoint === rightMockCliTraffic.endpoint &&
-    args.left.permissionMode === args.right.permissionMode &&
-    args.left.permissionScope === args.right.permissionScope &&
-    args.left.approvalReviewer === args.right.approvalReviewer &&
-    args.left.permissionEscalation === args.right.permissionEscalation
-  );
 }
 
 export function toProviderExecutionContext(
   args: ToProviderExecutionContextArgs,
 ): ProviderExecutionContext {
-  const permissionPolicy = resolveAdapterPermissionPolicy(args.execOpts);
+  const permissionPolicy: RuntimePermissionPolicy = args.execOpts;
   return {
     model: args.execOpts.model,
     serviceTier: args.execOpts.serviceTier,
     reasoningLevel: args.execOpts.reasoningLevel,
-    ...(args.execOpts.claudeCodePermissionMode !== undefined
-      ? { claudeCodePermissionMode: args.execOpts.claudeCodePermissionMode }
+    ...(args.execOpts.promptMode !== undefined
+      ? { promptMode: args.execOpts.promptMode }
       : {}),
-    claudeCodeMockCliTraffic:
-      args.execOpts.claudeCodeMockCliTraffic ??
-      DEFAULT_CLAUDE_CODE_MOCK_CLI_TRAFFIC_CONFIG,
-    workflowsEnabled: args.execOpts.workflowsEnabled,
-    memoryEnabled: args.execOpts.memoryEnabled,
-    providerSubagentsEnabled: args.execOpts.providerSubagentsEnabled,
+    providerOptions: args.execOpts.providerOptions,
     ...permissionPolicy,
     instructions: args.instructions,
     envVars: args.envVars,
-    ...(args.skillRoots && args.skillRoots.length > 0
-      ? { skillRoots: args.skillRoots }
-      : {}),
   };
 }

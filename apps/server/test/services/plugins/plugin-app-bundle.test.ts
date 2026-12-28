@@ -5,6 +5,7 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { upsertInstalledPlugin } from "@bb/db";
 import { PLUGIN_SDK_MAJOR, PLUGIN_SDK_VERSION } from "@bb/domain";
@@ -13,8 +14,6 @@ import {
   type TestAppHarness,
 } from "../../helpers/test-app.js";
 
-// The harness config uses serverPort 3334, so this host is on the local-app
-// origin allowlist (asset routes take no auth, but keep requests realistic).
 const BASE = "http://127.0.0.1:3334";
 
 const run = promisify(execFile);
@@ -56,9 +55,10 @@ function npmPersistence(packageName: string, version: string) {
 }
 
 const SERVER_SOURCE = `export default function plugin(bb: any) { bb.log.info("loaded"); }`;
-// Minimal real frontend entry: the automatic JSX transform exercises the
-// react/jsx-runtime shim, and the utility class exercises the Tailwind pass.
 const APP_SOURCE = `export default function App() {\n  return <div className="line-clamp-2">hi</div>;\n}\n`;
+const COMPRESSIBLE_APP_SOURCE = `const payload = ${JSON.stringify(
+  "compressible plugin bundle payload ".repeat(200),
+)};\nexport default function App() {\n  return <div className="line-clamp-2" data-payload={payload}>hi</div>;\n}\n`;
 
 async function writeAppPluginFixture(
   rootDir: string,
@@ -107,7 +107,10 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
 
   it("builds path installs at install time and serves hash-cached assets", async () => {
     const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-appy");
-    await writeAppPluginFixture(rootDir, { name: "bb-plugin-appy" });
+    await writeAppPluginFixture(rootDir, {
+      name: "bb-plugin-appy",
+      appSource: COMPRESSIBLE_APP_SOURCE,
+    });
 
     const entry = await harness.pluginService.installPath(rootDir);
     expect(entry.status).toBe("running");
@@ -124,41 +127,76 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(bundle.cssUrl).toBe(
       `/api/v1/plugins/appy/assets/app.css?h=${bundle.hash}`,
     );
-    // The install-time build materialized the dist outputs.
-    await stat(join(rootDir, "dist", "app.js"));
+    const jsStat = await stat(join(rootDir, "dist", "app.js"));
     await stat(join(rootDir, "dist", "app.meta.json"));
+    expect(bundle.jsBytes).toBe(jsStat.size);
 
-    // Matching content hash → served immutable, correct content type.
     const js = await harness.app.request(`${BASE}${bundle.jsUrl}`);
     expect(js.status).toBe(200);
     expect(js.headers.get("content-type")).toContain("text/javascript");
     expect(js.headers.get("cache-control")).toBe(
       "public, max-age=31536000, immutable",
     );
-    expect(await js.text()).toContain("__bbPluginRuntime");
+    const jsText = await js.text();
+    expect(jsText).toContain("__bbPluginRuntime");
+    expect(js.headers.get("content-encoding")).toBeNull();
+    expect(js.headers.get("content-length")).toBe(
+      String(Buffer.byteLength(jsText)),
+    );
+
+    const brotliJs = await harness.app.request(`${BASE}${bundle.jsUrl}`, {
+      headers: { "accept-encoding": "br, gzip" },
+    });
+    expect(brotliJs.headers.get("content-encoding")).toBe("br");
+    expect(
+      brotliJs.headers
+        .get("vary")
+        ?.split(",")
+        .map((value) => value.trim()),
+    ).toContain("Accept-Encoding");
+    expect(brotliJs.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    const brotliJsBytes = Buffer.from(await brotliJs.arrayBuffer());
+    expect(brotliJsBytes.length).toBeLessThan(Buffer.byteLength(jsText));
+    expect(brotliDecompressSync(brotliJsBytes).toString()).toBe(jsText);
+
+    const rejectedCompression = await harness.app.request(
+      `${BASE}${bundle.jsUrl}`,
+      { headers: { "accept-encoding": "br;q=0, gzip;q=0" } },
+    );
+    expect(rejectedCompression.headers.get("content-encoding")).toBeNull();
+    expect(await rejectedCompression.text()).toBe(jsText);
+
+    const brotliJsHead = await harness.app.request(`${BASE}${bundle.jsUrl}`, {
+      method: "HEAD",
+      headers: { "accept-encoding": "br, gzip" },
+    });
+    expect(brotliJsHead.headers.get("content-encoding")).toBe("br");
+    expect(brotliJsHead.headers.get("content-length")).toBe(
+      String(brotliJsBytes.length),
+    );
+    expect((await brotliJsHead.arrayBuffer()).byteLength).toBe(0);
 
     const css = await harness.app.request(`${BASE}${bundle.cssUrl}`);
     expect(css.status).toBe(200);
     expect(css.headers.get("content-type")).toContain("text/css");
     const cssText = await css.text();
     expect(cssText).toContain("line-clamp-2");
-    // Regression (plugin CSS leak): the utilities layer must open straight
-    // into @scope limited to this plugin's own mounts, so plugin utility
-    // rules apply neither to host elements nor to other plugins' panes.
-    // Unscoped, a plugin's plain `.flex-col` (same `utilities` layer, later
-    // stylesheet) overrides the host's `sm:flex-row` on every host element —
-    // media queries add no specificity, so the later plain rule wins
-    // page-wide; generically scoped, the same collision plays out between
-    // plugins (a later sheet's `.grid` beating an earlier sheet's
-    // `@md:flex`). The second arm keeps portals styled on hosts whose
-    // portal-scope predates the per-plugin id attribute.
-    expect(cssText).toMatch(
-      /@layer utilities \{\s*@scope \(\[data-bb-plugin="appy"\], \[data-bb-plugin-root\]:not\(\[data-bb-plugin\]\)\) \{/,
-    );
-    // And no utility rule sits in the utilities layer outside that scope.
-    expect(cssText).not.toMatch(/@layer utilities \{\s*\./);
+    const scope =
+      ":where([data-bb-plugin=appy],[data-bb-plugin-root]:not([data-bb-plugin]))";
+    expect(cssText).toContain(`${scope} .line-clamp-2`);
+    expect(cssText).toContain(`${scope}.line-clamp-2`);
+    expect(cssText).not.toMatch(/@layer utilities\{\./);
 
-    // Wrong/absent hash still serves current bytes, but uncached.
+    const gzipCss = await harness.app.request(`${BASE}${bundle.cssUrl}`, {
+      headers: { "accept-encoding": "br;q=0, gzip;q=1" },
+    });
+    expect(gzipCss.headers.get("content-encoding")).toBe("gzip");
+    const gzipCssBytes = Buffer.from(await gzipCss.arrayBuffer());
+    expect(gzipCssBytes.length).toBeLessThan(Buffer.byteLength(cssText));
+    expect(gunzipSync(gzipCssBytes).toString()).toBe(cssText);
+
     const staleHash = await harness.app.request(
       `${BASE}/api/v1/plugins/appy/assets/app.js?h=deadbeefdeadbeef`,
     );
@@ -170,7 +208,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(noHash.status).toBe(200);
     expect(noHash.headers.get("cache-control")).toBe("no-store");
 
-    // Unknown plugin / unknown asset file → 404.
     const unknownPlugin = await harness.app.request(
       `${BASE}/api/v1/plugins/nope/assets/app.js`,
     );
@@ -210,7 +247,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     await writeAppPluginFixture(rootDir, {
       name: "bb-plugin-typed-rpc",
       serverSource: `
-        import { defineRpcContract } from "@bb/plugin-sdk";
+        import { defineRpcContract } from "@get-bb/plugin-sdk";
         import { z } from "zod";
         const BACKEND_ONLY_SENTINEL = "backend-contract-must-not-bundle";
         export const rpcContract = defineRpcContract({
@@ -225,7 +262,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
         }
       `,
       appSource: `
-        import { definePluginApp, useRpc } from "@bb/plugin-sdk/app";
+        import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
         import type { rpcContract } from "./server";
         function Panel() {
           const rpc = useRpc<typeof rpcContract>();
@@ -250,12 +287,11 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-bad");
     await writeAppPluginFixture(rootDir, {
       name: "bb-plugin-bad",
-      appSource: "export default function App( {\n", // syntax error
+      appSource: "export default function App( {\n",
     });
     await expect(
       harness.pluginService.installPath(rootDir),
     ).rejects.toThrowError(/frontend bundle build for "bad" failed/);
-    // The failed install registered nothing.
     expect(harness.pluginService.list()).toHaveLength(0);
   }, 60_000);
 
@@ -264,7 +300,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     await writeAppPluginFixture(rootDir, { name: "bb-plugin-aged" });
     await harness.pluginService.installPath(rootDir);
 
-    // Simulate a bundle built by an older BB: same major, older version.
     const metaPath = join(rootDir, "dist", "app.meta.json");
     await writeFile(
       metaPath,
@@ -291,8 +326,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       join(rootDir, "dist", "app.meta.json"),
       JSON.stringify({ sdkMajor: staleMajor, sdkVersion: `${staleMajor}.0.0` }),
     );
-    // Registered as an npm source (the managed-materialization step is not
-    // under test); load must serve the published dist verbatim.
     upsertInstalledPlugin(harness.db, {
       ...npmPersistence("bb-plugin-oldie", "0.1.0"),
       id: "oldie",
@@ -313,13 +346,10 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       sdkVersion: `${staleMajor}.0.0`,
       compatible: false,
     });
-    // npm bundles are never rebuilt — the published meta is untouched.
     const meta = JSON.parse(
       await readFile(join(rootDir, "dist", "app.meta.json"), "utf8"),
     );
     expect(meta.sdkVersion).toBe(`${staleMajor}.0.0`);
-    // The backend (and even the asset) stays served; the frontend skips it
-    // based on compatible:false.
     const js = await harness.app.request(
       `${BASE}${entry?.app.bundle?.jsUrl ?? ""}`,
     );
@@ -327,10 +357,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
   });
 
   it("refreshes the served bundle hash on reload-by-id after dist changes (bb plugin dev cycle)", async () => {
-    // The P3.4 dev loop depends on exactly this: rebuild dist on disk, then
-    // POST /plugins/reload?id=<id> must serve a fresh content hash so open
-    // pages re-import the bundle. npm-style registration (handwritten dist,
-    // current SDK meta) keeps the test off the slow esbuild path.
     const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-devy");
     await writeAppPluginFixture(rootDir, { name: "bb-plugin-devy" });
     await mkdir(join(rootDir, "dist"), { recursive: true });
@@ -389,11 +415,9 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       .find((plugin) => plugin.id === "brittle");
     expect(before?.app.bundle).not.toBeNull();
 
-    // Stale meta forces a rebuild at the next load; the broken source makes
-    // it fail. The stale dist must NOT keep being advertised/served.
     await writeFile(
       join(rootDir, "app.tsx"),
-      "export default function App( {\n", // syntax error
+      "export default function App( {\n",
     );
     await writeFile(
       join(rootDir, "dist", "app.meta.json"),
@@ -404,7 +428,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     const entry = harness.pluginService
       .list()
       .find((plugin) => plugin.id === "brittle");
-    // Degraded-style: backend keeps running, detail explains the bundle.
     expect(entry?.status).toBe("running");
     expect(entry?.statusDetail).toContain("frontend bundle rebuild failed");
     expect(entry?.app).toEqual({ hasApp: true, bundle: null });
@@ -440,8 +463,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       .find((plugin) => plugin.id === "meta")?.app.bundle;
     expect(before?.compatible).toBe(true);
 
-    // Same js, no css — only the meta flips to an incompatible major. The
-    // hash must change so the frontend's hash-keyed reconcile re-evaluates.
     const staleMajor = PLUGIN_SDK_MAJOR + 1;
     await writeFile(
       join(rootDir, "dist", "app.meta.json"),
@@ -472,13 +493,10 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       version: "0.1.0",
       enabled: true,
     });
-    // The same parse gates npm install validation (registerInstalled uses
-    // readPluginAppBundleMeta), so covering it here covers both boundaries.
     const badMetas = [
-      { sdkMajor: -1, sdkVersion: "0.0.0" }, // negative major
-      { sdkMajor: 0.5, sdkVersion: "0.5.0" }, // non-integer major
-      { sdkMajor: PLUGIN_SDK_MAJOR, sdkVersion: "banana" }, // not semver
-      // internally inconsistent: major field disagrees with the version
+      { sdkMajor: -1, sdkVersion: "0.0.0" },
+      { sdkMajor: 0.5, sdkVersion: "0.5.0" },
+      { sdkMajor: PLUGIN_SDK_MAJOR, sdkVersion: "banana" },
       { sdkMajor: PLUGIN_SDK_MAJOR, sdkVersion: `${PLUGIN_SDK_MAJOR + 1}.0.0` },
     ];
     for (const badMeta of badMetas) {
@@ -563,11 +581,9 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       async () => {
         const workDir = join(harness.config.dataDir, "npm-work");
 
-        // Package 1: declares bb.app but ships no dist → refused.
         const noDistDir = join(workDir, "no-dist");
         await writeAppPluginFixture(noDistDir, { name: "bb-plugin-nodist" });
 
-        // Package 2: ships a prebuilt dist stamped with the current SDK.
         const prebuiltDir = join(workDir, "prebuilt");
         await writeAppPluginFixture(prebuiltDir, {
           name: "bb-plugin-prebuilt",
@@ -585,9 +601,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
           }),
         );
 
-        // Package 3: backend metadata is compatible, but the frontend was
-        // built for a different SDK major. Install must reject the whole
-        // package rather than accepting only its backend half.
         const partialDir = join(workDir, "partial");
         await writeAppPluginFixture(partialDir, {
           name: "bb-plugin-partial",
@@ -630,7 +643,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
           );
         }
 
-        // Minimal loopback npm registry (packument + tarball per package).
         const registry = await new Promise<Server>((resolvePromise) => {
           const server = createServer((request, response) => {
             const url = request.url ?? "";
@@ -683,9 +695,10 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
         process.env.npm_config_cache = join(workDir, "npm-cache");
         try {
           await expect(
-            harness.pluginService.install("npm:bb-plugin-nodist@0.1.0"),
+            harness.pluginService.install("npm:bb-plugin-nodist@0.1.0", {
+              kind: "root",
+            }),
           ).rejects.toThrowError(/must publish a prebuilt bundle/);
-          // The refused install cleaned up its managed prefix and row.
           expect(harness.pluginService.list()).toHaveLength(0);
           const prefix = join(
             harness.config.dataDir,
@@ -696,7 +709,9 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
           await expect(stat(prefix)).rejects.toThrowError();
 
           await expect(
-            harness.pluginService.install("npm:bb-plugin-partial@0.1.0"),
+            harness.pluginService.install("npm:bb-plugin-partial@0.1.0", {
+              kind: "root",
+            }),
           ).rejects.toThrowError(
             /app artifact.*SDK major.*rebuild the app artifact/,
           );
@@ -712,6 +727,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
 
           const entry = await harness.pluginService.install(
             "npm:bb-plugin-prebuilt@0.1.0",
+            { kind: "root" },
           );
           expect(entry.status).toBe("running");
           expect(entry.app.hasApp).toBe(true);

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { COMPACT_VIEWPORT_QUERY } from "@bb/shared-ui/hooks/use-compact-viewport";
 import type { Task } from "../../shared/contract.js";
 import { LIST_PREFERENCE_STORAGE_KEY } from "./list-preference.js";
+import { makeTask } from "../../test-fixtures.js";
 
-// Compact viewport so sort/filter menus render as clickable drawers in jsdom.
 window.matchMedia = (query: string) => ({
   matches: query === COMPACT_VIEWPORT_QUERY,
   media: query,
@@ -67,22 +67,16 @@ function task(
   priority: Task["priority"] = "none",
 ): Task {
   const prefix = projectId === PROJECT_A ? "ALP" : "BET";
-  return {
+  return makeTask({
     id: `01HZZZZZZZZZZZZZZZZZZZZT${projectId.slice(-2)}${number}`,
     projectId,
     number,
     key: `${prefix}-${number}`,
     title: `Task ${number}`,
-    description: "",
     status,
     priority,
-    dueDate: null,
-    parentTaskId: null,
     position: number,
-    createdAt: "2026-07-15T00:00:00.000Z",
-    updatedAt: "2026-07-15T00:00:00.000Z",
-    labelIds: [],
-  };
+  });
 }
 
 const tasksA = [
@@ -91,10 +85,7 @@ const tasksA = [
   task(PROJECT_A, 3, "done", "low"),
 ];
 
-const tasksB = [
-  task(PROJECT_B, 1, "todo"),
-  task(PROJECT_B, 2, "in_progress"),
-];
+const tasksB = [task(PROJECT_B, 1, "todo"), task(PROJECT_B, 2, "in_progress")];
 
 function applyListFilters(
   tasks: Task[],
@@ -204,7 +195,9 @@ async function selectSort(
 ) {
   fireEvent.click(slot.getByRole("button", { name: /Sort/ }));
   const drawer = await slot.findByRole("dialog", { name: "Sort tasks" });
-  fireEvent.click(within(drawer).getByRole("menuitemcheckbox", { name: label }));
+  fireEvent.click(
+    await within(drawer).findByRole("menuitemcheckbox", { name: label }),
+  );
 }
 
 describe("list filter/sort preference persistence", () => {
@@ -224,7 +217,6 @@ describe("list filter/sort preference persistence", () => {
       ),
     );
 
-    // Filter to done only via the Status chip.
     fireEvent.click(slot.getByRole("button", { name: /^Status/ }));
     const doneOption = await slot.findByRole("menuitemcheckbox", {
       name: /Done/,
@@ -232,7 +224,9 @@ describe("list filter/sort preference persistence", () => {
     fireEvent.click(doneOption);
 
     await waitFor(() => {
-      expect(window.localStorage.getItem(LIST_PREFERENCE_STORAGE_KEY)).not.toBeNull();
+      expect(
+        window.localStorage.getItem(LIST_PREFERENCE_STORAGE_KEY),
+      ).not.toBeNull();
     });
 
     slot.lifecycle.unmount();
@@ -246,11 +240,9 @@ describe("list filter/sort preference persistence", () => {
     expect(
       remounted.getByRole("button", { name: /Sort/ }).textContent,
     ).toContain("Priority");
-    // Active status filter is reflected on the chip label.
     expect(
       remounted.getByRole("button", { name: /^Status/ }).textContent,
     ).toContain("Done");
-    // Only done task remains visible for project A.
     expect(remounted.queryByText("ALP-1")).toBeNull();
     expect(remounted.queryByText("ALP-2")).toBeNull();
     expect(remounted.getByText("ALP-3")).toBeDefined();
@@ -266,9 +258,9 @@ describe("list filter/sort preference persistence", () => {
     await slotA.findByText("ALP-1");
     await selectSort(slotA, "Priority");
     await waitFor(() =>
-      expect(
-        slotA.getByRole("button", { name: /Sort/ }).textContent,
-      ).toContain("Priority"),
+      expect(slotA.getByRole("button", { name: /Sort/ }).textContent).toContain(
+        "Priority",
+      ),
     );
     slotA.lifecycle.unmount();
 
@@ -278,15 +270,14 @@ describe("list filter/sort preference persistence", () => {
       { rpc: baseRpc() },
     );
     await slotB.findByText("BET-1");
-    // Project B still defaults to manual.
-    expect(slotB.getByRole("button", { name: /Sort/ }).textContent).not.toContain(
-      "Priority",
-    );
+    expect(
+      slotB.getByRole("button", { name: /Sort/ }).textContent,
+    ).not.toContain("Priority");
     await selectSort(slotB, "Due date");
     await waitFor(() =>
-      expect(
-        slotB.getByRole("button", { name: /Sort/ }).textContent,
-      ).toContain("Due date"),
+      expect(slotB.getByRole("button", { name: /Sort/ }).textContent).toContain(
+        "Due date",
+      ),
     );
     slotB.lifecycle.unmount();
 
@@ -296,9 +287,9 @@ describe("list filter/sort preference persistence", () => {
       { rpc: baseRpc() },
     );
     await backToA.findByText("ALP-1");
-    expect(
-      backToA.getByRole("button", { name: /Sort/ }).textContent,
-    ).toContain("Priority");
+    expect(backToA.getByRole("button", { name: /Sort/ }).textContent).toContain(
+      "Priority",
+    );
     expect(
       backToA.getByRole("button", { name: /Sort/ }).textContent,
     ).not.toContain("Due date");
@@ -306,7 +297,6 @@ describe("list filter/sort preference persistence", () => {
 
   it("remembers an explicit clear across remount", async () => {
     const registration = app.navPanels[0]!;
-    // Seed a preference, then clear via UI.
     window.localStorage.setItem(
       LIST_PREFERENCE_STORAGE_KEY,
       JSON.stringify({
@@ -347,7 +337,6 @@ describe("list filter/sort preference persistence", () => {
     expect(
       remounted.getByRole("button", { name: /Sort/ }).textContent,
     ).toContain("Priority");
-    // Filters cleared; sort still priority because Clear only resets filters.
     expect(remounted.getByText("ALP-2")).toBeDefined();
   });
 
@@ -363,7 +352,6 @@ describe("list filter/sort preference persistence", () => {
         "Priority",
       ),
     );
-    // Session still applies sort even though nothing was persisted.
     expect(slot.getByText("ALP-2")).toBeDefined();
   });
 
@@ -398,11 +386,7 @@ describe("list filter/sort preference persistence", () => {
   it("persists priority and label filters and sends resolved label ids", async () => {
     const registration = app.navPanels[0]!;
     const rpc = baseRpc();
-    const slot = renderSlot(
-      registration,
-      { subPath: PROJECT_A },
-      { rpc },
-    );
+    const slot = renderSlot(registration, { subPath: PROJECT_A }, { rpc });
     await slot.findByText("ALP-1");
 
     fireEvent.click(slot.getByRole("button", { name: /^Priority/ }));
@@ -419,12 +403,12 @@ describe("list filter/sort preference persistence", () => {
       const stored = JSON.parse(
         window.localStorage.getItem(LIST_PREFERENCE_STORAGE_KEY)!,
       );
-      expect(
-        stored.scopes[`project:${PROJECT_A}`].filters.priorities,
-      ).toEqual(["urgent"]);
-      expect(
-        stored.scopes[`project:${PROJECT_A}`].filters.labelNames,
-      ).toEqual(["Bug"]);
+      expect(stored.scopes[`project:${PROJECT_A}`].filters.priorities).toEqual([
+        "urgent",
+      ]);
+      expect(stored.scopes[`project:${PROJECT_A}`].filters.labelNames).toEqual([
+        "Bug",
+      ]);
     });
 
     await waitFor(() => {
@@ -476,11 +460,7 @@ describe("list filter/sort preference persistence", () => {
       }),
     );
     const rpc = baseRpc();
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: PROJECT_A },
-      { rpc },
-    );
+    const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_A }, { rpc });
     await slot.findByRole("button", { name: /^Label/ });
     expect(slot.getByRole("button", { name: /^Label/ }).textContent).toContain(
       "DeletedLabel",
@@ -496,9 +476,10 @@ describe("list filter/sort preference persistence", () => {
         ),
       ).toBe(true);
     });
-    // Empty labelIds filter yields no rows (not the full unfiltered list).
-    expect(slot.queryByText("ALP-1")).toBeNull();
-    expect(slot.queryByText("ALP-2")).toBeNull();
+    await waitFor(() => {
+      expect(slot.queryByText("ALP-1")).toBeNull();
+      expect(slot.queryByText("ALP-2")).toBeNull();
+    });
   });
 });
 

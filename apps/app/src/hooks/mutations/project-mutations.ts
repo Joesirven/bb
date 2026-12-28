@@ -2,19 +2,15 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
   CreateProjectRequest,
   CreateProjectSourceRequest,
-  ProjectResponse,
   ReorderProjectRequest,
   UpdateProjectRequest,
   UploadedPromptAttachment,
 } from "@bb/server-contract";
 import { sdk } from "@/lib/sdk";
+import { registerLocalAttachmentPreview } from "@/lib/attachment-local-previews";
 import {
   applyProjectCreateResult,
   applyProjectDeleteResult,
-  applyReorderProjectResult,
-  beginReorderProjectTransaction,
-  rollbackReorderProjectTransaction,
-  type ReorderProjectTransaction,
 } from "../cache-owners/project-cache-owner";
 import {
   invalidateProjectListQueries,
@@ -44,7 +40,7 @@ interface UpdateProjectMutationRequest extends UpdateProjectRequest {
 }
 
 interface ReorderProjectMutationRequest extends ReorderProjectRequest {
-  projectId: string;
+  id: string;
 }
 
 interface UploadPromptAttachmentRequest {
@@ -88,31 +84,11 @@ export function useReorderProject() {
   return useMutation({
     meta: {
       errorMessage: "Failed to reorder project.",
-      showErrorToast: false,
     },
-    mutationFn: ({
-      projectId,
-      previousProjectId,
-      nextProjectId,
-    }: ReorderProjectMutationRequest): Promise<ProjectResponse[]> =>
-      sdk.projects.reorder({
-        projectId,
-        previousProjectId,
-        nextProjectId,
-      }),
-    onMutate: (variables): ReorderProjectTransaction =>
-      beginReorderProjectTransaction({
-        queryClient,
-        request: variables,
-      }),
-    onError: (_error, _variables, context) => {
-      rollbackReorderProjectTransaction({
-        queryClient,
-        transaction: context,
-      });
-    },
-    onSuccess: (projects) => {
-      applyReorderProjectResult({ projects, queryClient });
+    mutationFn: ({ id, ...request }: ReorderProjectMutationRequest) =>
+      sdk.projects.reorder({ projectId: id, ...request }),
+    onSuccess: () => {
+      invalidateProjectListQueries({ queryClient });
     },
   });
 }
@@ -161,11 +137,6 @@ interface AddProjectSourceMutationRequest {
   request: CreateProjectSourceRequest;
 }
 
-/**
- * Source add for the guided machine-setup dialog (clone or existing folder).
- * Errors render inline in the dialog — clone failures carry git stderr the
- * user needs to read — so the global error toast is suppressed.
- */
 export function useAddProjectSource() {
   const queryClient = useQueryClient();
 
@@ -239,11 +210,17 @@ export function useUploadPromptAttachment() {
       errorMessage: "Failed to upload attachment.",
       showErrorToast: false,
     },
-    mutationFn: ({
+    mutationFn: async ({
       projectId,
       file,
-    }: UploadPromptAttachmentRequest): Promise<UploadedPromptAttachment> =>
-      sdk.projects.attachments.upload({ projectId, clientFile: file }),
+    }: UploadPromptAttachmentRequest): Promise<UploadedPromptAttachment> => {
+      const uploaded = await sdk.projects.attachments.upload({
+        projectId,
+        clientFile: file,
+      });
+      registerLocalAttachmentPreview(uploaded.path, file);
+      return uploaded;
+    },
     retry: false,
   });
 }

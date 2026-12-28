@@ -1,69 +1,79 @@
-import type { IconName } from "@bb/shared-ui/icon";
 import { matchPath } from "react-router-dom";
 import {
   getPluginsRoutePath,
   getRegistrySkillsRoutePath,
   getSkillsRoutePath,
-  TOOLS_PLUGIN_BROWSE_ROUTE_PATH,
-  TOOLS_PLUGIN_DETAIL_ROUTE_PATH,
-  TOOLS_REGISTRY_SKILLS_ROUTE_PATH,
-  TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH,
-  TOOLS_SKILL_DETAIL_ROUTE_PATH,
-  LEGACY_TOOLS_SKILL_DETAIL_ROUTE_PATH,
+  PLUGIN_DETAIL_ROUTE_PATH,
+  REGISTRY_SKILLS_ROUTE_PATH,
+  REGISTRY_SKILL_DETAIL_ROUTE_PATH,
+  SKILL_DETAIL_ROUTE_PATH,
+  SETTINGS_PLUGINS_ROUTE_PATH,
   AUTOMATIONS_BROWSE_ROUTE_PATH,
   AUTOMATIONS_ROUTE_PATH,
   AUTOMATION_DETAIL_ROUTE_PATH,
   AUTOMATION_EDIT_ROUTE_PATH,
+  isPluginsRoutePath,
+  isSkillsRoutePath,
 } from "@/lib/route-paths";
 
 export type ToolsSectionId = "skills" | "plugins";
 
-export interface ToolsSectionDefinition {
+export const TOOLS_PAGE_BAND_CLASSES = "mx-auto w-full max-w-5xl px-4 md:px-5";
+
+interface ToolsSectionDefinition {
   id: ToolsSectionId;
   label: string;
-  icon: IconName;
   to: string;
 }
 
-export const TOOLS_SECTIONS = {
+const TOOLS_SECTIONS = {
   skills: {
     id: "skills",
     label: "Skills",
-    icon: "Zap",
     to: getSkillsRoutePath(),
   },
   plugins: {
     id: "plugins",
     label: "Plugins",
-    icon: "ElectricPlugs",
     to: getPluginsRoutePath(),
   },
 } satisfies Record<ToolsSectionId, ToolsSectionDefinition>;
 
-/**
- * What each section calls the collection the user already owns. Skills call it
- * the Library; plugins call it Installed. Breadcrumbs and the collection tab
- * both read this, so renaming happens in one place.
- */
-export const TOOLS_OWNED_COLLECTION_LABEL = {
-  skills: "Library",
+const TOOLS_OWNED_COLLECTION_LABEL = {
+  skills: "My skills",
   plugins: "Installed",
 } as const satisfies Record<ToolsSectionId, string>;
 
-export const TOOLS_OWNED_COLLECTION_VIEW = {
+const TOOLS_OWNED_COLLECTION_VIEW = {
   skills: "library",
   plugins: "installed",
 } as const satisfies Record<ToolsSectionId, string>;
 
 export function getToolsOwnedCollectionRoutePath(id: ToolsSectionId): string {
-  return `${TOOLS_SECTIONS[id].to}?view=${TOOLS_OWNED_COLLECTION_VIEW[id]}`;
+  return id === "plugins"
+    ? SETTINGS_PLUGINS_ROUTE_PATH
+    : `${TOOLS_SECTIONS[id].to}?view=${TOOLS_OWNED_COLLECTION_VIEW[id]}`;
 }
 
-export const TOOLS_NAV_ITEMS = [TOOLS_SECTIONS.plugins, TOOLS_SECTIONS.skills];
-
-export interface ToolsBreadcrumbSegment {
+interface ToolsBreadcrumbSegment {
   label: string;
   to?: string;
+}
+
+function resolvePluginCreateBreadcrumbs(
+  pathname: string,
+  search: string,
+): ToolsBreadcrumbSegment[] | null {
+  if (
+    pathname !== TOOLS_SECTIONS.plugins.to ||
+    new URLSearchParams(search).get("view") !== "create"
+  ) {
+    return null;
+  }
+  return [
+    { label: "Plugins", to: getPluginsRoutePath() },
+    { label: "Create a plugin" },
+  ];
 }
 
 export function resolveAutomationBreadcrumbs(
@@ -110,9 +120,7 @@ function routeResourceLabel(value: string | undefined, fallback: string) {
   let decoded = value;
   try {
     decoded = decodeURIComponent(value);
-  } catch {
-    // React Router may already have decoded the segment; use it as-is.
-  }
+  } catch {}
   const segments = decoded.split("/").filter(Boolean);
   return segments.at(-1) ?? fallback;
 }
@@ -132,7 +140,7 @@ function collectionCrumb(
 
 const DETAIL_ROUTES = [
   {
-    pattern: TOOLS_REGISTRY_SKILL_DETAIL_ROUTE_PATH,
+    pattern: REGISTRY_SKILL_DETAIL_ROUTE_PATH,
     section: "skills",
     collection: collectionCrumb(
       "skills",
@@ -143,23 +151,14 @@ const DETAIL_ROUTES = [
     fallback: "Skill",
   },
   {
-    pattern: TOOLS_SKILL_DETAIL_ROUTE_PATH,
+    pattern: SKILL_DETAIL_ROUTE_PATH,
     section: "skills",
     collection: collectionCrumb("skills"),
     param: "skillId",
     fallback: "Skill",
   },
   {
-    // The pre-Library route still resolves so a deep link keeps its header and
-    // document title for the redirect window instead of flashing an empty one.
-    pattern: LEGACY_TOOLS_SKILL_DETAIL_ROUTE_PATH,
-    section: "skills",
-    collection: collectionCrumb("skills"),
-    param: "skillId",
-    fallback: "Skill",
-  },
-  {
-    pattern: TOOLS_PLUGIN_DETAIL_ROUTE_PATH,
+    pattern: PLUGIN_DETAIL_ROUTE_PATH,
     section: "plugins",
     collection: collectionCrumb("plugins"),
     param: "pluginId",
@@ -167,42 +166,48 @@ const DETAIL_ROUTES = [
   },
 ] as const;
 
-const BROWSE_ROUTES = [
-  ["skills", TOOLS_REGISTRY_SKILLS_ROUTE_PATH],
-  ["plugins", TOOLS_PLUGIN_BROWSE_ROUTE_PATH],
-] as const;
-
-const ROOT_ROUTE_ALIASES: Record<ToolsSectionId, readonly string[]> = {
-  skills: ["/tools", "/skills"],
-  plugins: [],
-};
-
 export function resolveToolsBreadcrumbs(
   pathname: string,
   search = "",
   resourceLabel?: string | null,
 ): ToolsBreadcrumbSegment[] | null {
   const view = new URLSearchParams(search).get("view");
-  // Browse is matched before detail on purpose. A single-param detail pattern
-  // such as /tools/plugins/:pluginId also matches /tools/plugins/browse, so
-  // testing detail first resolves the reserved "browse" segment as a resource
-  // id and yields "Plugins / Installed / browse".
-  for (const [section, browseRoute] of BROWSE_ROUTES) {
-    if (
-      pathname === browseRoute ||
-      (pathname === TOOLS_SECTIONS[section].to &&
-        view !== TOOLS_OWNED_COLLECTION_VIEW[section])
-    ) {
-      return [sectionCrumb(section), { label: "Browse" }];
+  const pluginCreateBreadcrumbs = resolvePluginCreateBreadcrumbs(
+    pathname,
+    search,
+  );
+  if (pluginCreateBreadcrumbs !== null) {
+    return pluginCreateBreadcrumbs;
+  }
+  if (pathname === REGISTRY_SKILLS_ROUTE_PATH) {
+    return [sectionCrumb("skills"), { label: "Browse" }];
+  }
+
+  for (const section of [TOOLS_SECTIONS.plugins, TOOLS_SECTIONS.skills]) {
+    if (pathname === section.to) {
+      return [
+        sectionCrumb(section.id),
+        {
+          label:
+            view === TOOLS_OWNED_COLLECTION_VIEW[section.id]
+              ? TOOLS_OWNED_COLLECTION_LABEL[section.id]
+              : "Browse",
+        },
+      ];
     }
   }
 
   for (const detail of DETAIL_ROUTES) {
     const match = matchPath(detail.pattern, pathname);
     if (!match) continue;
+    const collection =
+      detail.section === "plugins" &&
+      view !== TOOLS_OWNED_COLLECTION_VIEW.plugins
+        ? collectionCrumb("plugins", "Browse", getPluginsRoutePath())
+        : detail.collection;
     return [
       sectionCrumb(detail.section),
-      detail.collection,
+      collection,
       {
         label:
           resourceLabel ??
@@ -211,22 +216,94 @@ export function resolveToolsBreadcrumbs(
     ];
   }
 
-  for (const section of TOOLS_NAV_ITEMS) {
-    if (
-      pathname === section.to ||
-      ROOT_ROUTE_ALIASES[section.id].includes(pathname)
-    ) {
-      if (
-        pathname === section.to &&
-        view !== TOOLS_OWNED_COLLECTION_VIEW[section.id]
-      ) {
-        continue;
-      }
-      return [
-        sectionCrumb(section.id),
-        { label: TOOLS_OWNED_COLLECTION_LABEL[section.id] },
-      ];
-    }
-  }
   return null;
+}
+
+interface ResourcePageDefinition {
+  id:
+    | "plugins-browse"
+    | "plugins-installed"
+    | "skills-browse"
+    | "skills-library";
+  label: string;
+  to: string;
+}
+
+export const PLUGIN_PAGES: readonly ResourcePageDefinition[] = [
+  {
+    id: "plugins-browse",
+    label: "Browse plugins",
+    to: TOOLS_SECTIONS.plugins.to,
+  },
+  {
+    id: "plugins-installed",
+    label: "Installed plugins",
+    to: `${TOOLS_SECTIONS.plugins.to}?view=installed`,
+  },
+];
+
+export const SKILL_PAGES: readonly ResourcePageDefinition[] = [
+  {
+    id: "skills-browse",
+    label: "Browse skills",
+    to: TOOLS_SECTIONS.skills.to,
+  },
+  {
+    id: "skills-library",
+    label: TOOLS_OWNED_COLLECTION_LABEL.skills,
+    to: getToolsOwnedCollectionRoutePath("skills"),
+  },
+];
+
+export function resolveToolsActivePage(
+  pathname: string,
+  search = "",
+): ResourcePageDefinition["id"] {
+  const view = new URLSearchParams(search).get("view");
+  for (const detail of DETAIL_ROUTES) {
+    if (matchPath(detail.pattern, pathname) === null) continue;
+    if (detail.section === "plugins") {
+      return view === TOOLS_OWNED_COLLECTION_VIEW.plugins
+        ? "plugins-installed"
+        : "plugins-browse";
+    }
+    return detail.collection.label === TOOLS_OWNED_COLLECTION_LABEL.skills
+      ? "skills-library"
+      : "skills-browse";
+  }
+  const section = resolveToolsSection(pathname);
+  if (section === "plugins") {
+    return view === TOOLS_OWNED_COLLECTION_VIEW.plugins
+      ? "plugins-installed"
+      : "plugins-browse";
+  }
+  return view === TOOLS_OWNED_COLLECTION_VIEW.skills
+    ? "skills-library"
+    : "skills-browse";
+}
+
+type ResourceWorkspaceHeaderMeta =
+  | { kind: "section-title"; title: string }
+  | { kind: "breadcrumbs"; breadcrumbs: ToolsBreadcrumbSegment[] };
+
+export function resolvePluginsWorkspaceHeaderMeta(
+  pathname: string,
+  search = "",
+): ResourceWorkspaceHeaderMeta | null {
+  if (!isPluginsRoutePath(pathname)) return null;
+  const pluginCreateBreadcrumbs = resolvePluginCreateBreadcrumbs(
+    pathname,
+    search,
+  );
+  if (pluginCreateBreadcrumbs !== null) {
+    return { kind: "breadcrumbs", breadcrumbs: pluginCreateBreadcrumbs };
+  }
+  return { kind: "section-title", title: "Plugins" };
+}
+
+export function resolveSkillsWorkspaceHeaderMeta(
+  pathname: string,
+): ResourceWorkspaceHeaderMeta | null {
+  if (!isSkillsRoutePath(pathname)) return null;
+  return { kind: "section-title", title: "Skills" };
 }

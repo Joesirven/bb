@@ -1,23 +1,28 @@
+import { z } from "zod";
 import { delimiter } from "node:path";
-import { defaultFeatureFlags, hostTypeSchema, type HostType } from "@bb/domain";
+import { defaultFeatureFlags } from "@bb/domain";
 import { DEFAULTS } from "./defaults.js";
 import { defineEnvVar, type EnvVarParseArgs } from "./env.js";
 import {
   APP_SURFACE_ENV_NAME,
-  DEFAULT_APP_SURFACE,
+  APP_SURFACE_WEB,
   formatAppSurfaceValues,
   parseAppSurface,
   type AppSurface,
 } from "./app-surface.js";
 import {
+  validateInferenceFallbackModel,
   validateInferenceModel,
   validateTranscriptionModel,
 } from "./inference-model.js";
 import { validateLogLevel } from "./log-level.js";
 import { validateOptionalUrl, validateRequiredUrl } from "./public-url.js";
-import { parsePortValue } from "./runtime.js";
+import { BB_LOOPBACK_HOST, parsePortValue } from "./runtime.js";
+import { toOptionalString } from "./strings.js";
 
-export function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
+export type ServerBindHost = "127.0.0.1" | "0.0.0.0";
+
+function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
   const normalizedValue = args.value.trim().toLowerCase();
   if (
     normalizedValue === "true" ||
@@ -39,7 +44,7 @@ export function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
   throw new Error(`${args.name} must be a boolean`);
 }
 
-export function parseAppSurfaceEnvValue(args: EnvVarParseArgs): AppSurface {
+function parseAppSurfaceEnvValue(args: EnvVarParseArgs): AppSurface {
   const parsed = parseAppSurface(args.value);
   if (parsed !== undefined) {
     return parsed;
@@ -47,9 +52,7 @@ export function parseAppSurfaceEnvValue(args: EnvVarParseArgs): AppSurface {
   throw new Error(`${args.name} must be one of ${formatAppSurfaceValues()}`);
 }
 
-export function parseOptionalPortEnvValue(
-  args: EnvVarParseArgs,
-): number | undefined {
+function parseOptionalPortEnvValue(args: EnvVarParseArgs): number | undefined {
   if (args.value === "0") {
     return undefined;
   }
@@ -60,11 +63,10 @@ export function parseOptionalPortEnvValue(
   });
 }
 
-export function parseOptionalTrimmedStringEnvValue(
+function parseOptionalTrimmedStringEnvValue(
   args: EnvVarParseArgs,
 ): string | undefined {
-  const trimmedValue = args.value.trim();
-  return trimmedValue.length === 0 ? undefined : trimmedValue;
+  return toOptionalString(args.value);
 }
 
 function parseStringEnvValue(args: EnvVarParseArgs): string {
@@ -93,6 +95,19 @@ function parsePortEnvValue(args: EnvVarParseArgs): number {
   });
 }
 
+export function parseServerBindHost(value: string): ServerBindHost {
+  const trimmedValue = value.trim();
+  if (trimmedValue === "127.0.0.1" || trimmedValue === "0.0.0.0") {
+    return trimmedValue;
+  }
+
+  throw new Error('BB_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
+}
+
+function parseServerBindHostEnvValue(args: EnvVarParseArgs): ServerBindHost {
+  return parseServerBindHost(args.value);
+}
+
 function parsePositiveIntegerEnvValue(args: EnvVarParseArgs): number {
   const parsed = Number(args.value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
@@ -117,22 +132,12 @@ function parseInferenceModelValue(args: EnvVarParseArgs): string {
   return validateInferenceModel(args.value);
 }
 
-function parseTranscriptionModelValue(args: EnvVarParseArgs): string {
-  return validateTranscriptionModel(args.value);
+function parseInferenceFallbackModelValue(args: EnvVarParseArgs): string {
+  return validateInferenceFallbackModel(args.value);
 }
 
-function parseHostTypeValue(args: EnvVarParseArgs): HostType | undefined {
-  const trimmedValue = args.value.trim();
-  if (trimmedValue.length === 0) {
-    return undefined;
-  }
-
-  const parsedHostType = hostTypeSchema.safeParse(trimmedValue);
-  if (!parsedHostType.success) {
-    throw new Error(`Invalid ${args.name} "${trimmedValue}"`);
-  }
-
-  return parsedHostType.data;
+function parseTranscriptionModelValue(args: EnvVarParseArgs): string {
+  return validateTranscriptionModel(args.value);
 }
 
 export const BB_LOG_LEVEL_ENV = defineEnvVar<string>({
@@ -145,6 +150,12 @@ export const BB_SERVER_PORT_ENV = defineEnvVar<number>({
   description: "HTTP port for the server",
   name: "BB_SERVER_PORT",
   parse: parsePortEnvValue,
+});
+
+export const BB_SERVER_BIND_HOST_ENV = defineEnvVar<ServerBindHost>({
+  description: "HTTP bind host for the server",
+  name: "BB_SERVER_BIND_HOST",
+  parse: parseServerBindHostEnvValue,
 });
 
 export const BB_HOST_DAEMON_PORT_ENV = defineEnvVar<number>({
@@ -163,6 +174,13 @@ export const BB_APP_VERSION_ENV = defineEnvVar<string>({
   description:
     "Version of the running bb-app package. The bb-app launcher sets this from packages/bb-app/package.json; defaults to a sentinel for dev/source runs.",
   name: "BB_APP_VERSION",
+  parse: parseNonEmptyStringEnvValue,
+});
+
+export const BB_SERVER_LAUNCH_ID_ENV = defineEnvVar<string>({
+  description:
+    "Internal per-spawn identity the bb-app launcher hands its server child. The server echoes it on /health so the launcher can tell its own child apart from another bb server that already owns the port.",
+  name: "BB_SERVER_LAUNCH_ID",
   parse: parseNonEmptyStringEnvValue,
 });
 
@@ -187,10 +205,24 @@ export const BB_EXTERNAL_URL_ENV = defineEnvVar<string>({
   parse: parseOptionalUrlEnvValue,
 });
 
+export const BB_MARKETPLACE_URL_ENV = defineEnvVar<string>({
+  description:
+    "Manifest URL of the reserved bb-community plugin marketplace, which lists as BB Community. Point it at a local file server to test catalog refreshes.",
+  name: "BB_MARKETPLACE_URL",
+  parse: parseOptionalUrlEnvValue,
+});
+
 export const BB_INFERENCE_ENV = defineEnvVar<string>({
   description: "Inference model used for server-side completions",
   name: "BB_INFERENCE",
   parse: parseInferenceModelValue,
+});
+
+export const BB_INFERENCE_FALLBACK_ENV = defineEnvVar<string>({
+  description:
+    "Fallback inference model used after a transient server-side completion failure",
+  name: "BB_INFERENCE_FALLBACK",
+  parse: parseInferenceFallbackModelValue,
 });
 
 export const BB_TRANSCRIPTION_ENV = defineEnvVar<string>({
@@ -215,7 +247,7 @@ export const BB_POSTHOG_API_KEY_ENV = defineEnvVar<string>({
 
 export const BB_TELEMETRY_ENV = defineEnvVar<boolean>({
   description:
-    "Anonymous usage telemetry (app starts, thread creation counts, and user message counts). Set to false to opt out.",
+    "Anonymous usage telemetry (app starts, thread creation counts, user message counts, and plugin installs). Set to false to opt out.",
   name: "BB_TELEMETRY",
   parse: parseBooleanEnvValue,
 });
@@ -236,7 +268,7 @@ export const BB_FF_TIMELINE_WINDOW_EVENT_BUDGET_ENV = defineEnvVar<number>({
 
 export const BB_DEV_APP_HOST_ENV = defineEnvVar<string>({
   description:
-    "Development-only Vite bind host override for apps/app. Defaults to 0.0.0.0 when unset.",
+    "Development-only Vite bind host override for apps/app. Defaults to 127.0.0.1 when unset.",
   name: "BB_DEV_APP_HOST",
   parse: parseStringEnvValue,
 });
@@ -254,13 +286,6 @@ export const BB_CLI_DIR_ENV = defineEnvVar<string | undefined>({
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
-export const BB_CLI_ENV = defineEnvVar<string | undefined>({
-  description:
-    "Absolute path to the daemon-managed bb CLI (injected into agent shells; official entrypoints re-exec here when set)",
-  name: "BB_CLI",
-  parse: parseOptionalTrimmedStringEnvValue,
-});
-
 export const BB_INHERITED_SKILLS_ROOTS_ENV = defineEnvVar<string[]>({
   description:
     "Development-only path list of lower-priority inherited bb skill roots",
@@ -275,6 +300,20 @@ export const BB_BRIDGE_DIR_ENV = defineEnvVar<string | undefined>({
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
+export const BB_SERVER_HEADERS_ENV = defineEnvVar<Record<string, string>>({
+  description: "Private JSON headers attached to machine server requests",
+  name: "BB_SERVER_HEADERS",
+  parse: ({ value }) => {
+    try {
+      return z.record(z.string(), z.string()).parse(JSON.parse(value));
+    } catch {
+      throw new Error(
+        "BB_SERVER_HEADERS must be a JSON object with string values",
+      );
+    }
+  },
+});
+
 export const BB_CONNECT_MACHINE_CREDENTIAL_ENV = defineEnvVar<
   string | undefined
 >({
@@ -282,12 +321,6 @@ export const BB_CONNECT_MACHINE_CREDENTIAL_ENV = defineEnvVar<
     "Daemon-managed bb connect credential for traversing the public machine gate",
   name: "BB_CONNECT_MACHINE_CREDENTIAL",
   parse: parseOptionalTrimmedStringEnvValue,
-});
-
-export const BB_CONNECT_MACHINE_ID_ENV = defineEnvVar<string>({
-  description: "Cloud machine identifier paired with the bb connect credential",
-  name: "BB_CONNECT_MACHINE_ID",
-  parse: parseNonEmptyStringEnvValue,
 });
 
 export const BB_HOST_ENROLL_KEY_ENV = defineEnvVar<string | undefined>({
@@ -318,25 +351,20 @@ export const BB_HOST_NAME_ENV = defineEnvVar<string | undefined>({
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
-export const BB_HOST_TYPE_ENV = defineEnvVar<HostType | undefined>({
-  description: "Host type override for daemon bootstrap",
-  name: "BB_HOST_TYPE",
-  parse: parseHostTypeValue,
-});
-
 export const DEFAULT_BB_APP_VERSION = DEFAULTS.appVersion;
-export const DEFAULT_BB_APP_SURFACE = DEFAULT_APP_SURFACE;
+export const DEFAULT_BB_APP_SURFACE = APP_SURFACE_WEB;
 export const DEFAULT_BB_APP_URL = "";
+export const DEFAULT_BB_SERVER_BIND_HOST: ServerBindHost = BB_LOOPBACK_HOST;
 export const DEFAULT_BB_EXTERNAL_URL = "";
 export const DEFAULT_OPENAI_API_KEY = "";
-// Public write-only PostHog ingestion key (these are safe to ship; they can
-// only create events). Telemetry still only activates in production server
-// runs and can always be disabled with BB_TELEMETRY=false.
 export const DEFAULT_BB_POSTHOG_API_KEY =
   "phc_tejoYoNLV6vG8QAd5eYXXvcsENFYnP4brpZDGqG7zvpy";
 export const DEFAULT_BB_TELEMETRY = true;
 export const DEFAULT_BB_DEV_APP_HOST = "";
+export const DEFAULT_BB_MARKETPLACE_URL =
+  "https://getbb.app/marketplace/v2/marketplace.json";
 export const DEFAULT_BB_INFERENCE = DEFAULTS.inferenceModel;
+export const DEFAULT_BB_INFERENCE_FALLBACK = DEFAULTS.inferenceFallbackModel;
 export const DEFAULT_BB_TRANSCRIPTION = DEFAULTS.transcriptionModel;
 export const DEFAULT_BB_FF_PLACEHOLDER = defaultFeatureFlags.placeholder;
 export const DEFAULT_BB_FF_TIMELINE_WINDOW_EVENT_BUDGET =

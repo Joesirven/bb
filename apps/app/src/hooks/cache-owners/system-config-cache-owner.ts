@@ -6,19 +6,16 @@ import {
 import type { SystemConfigResponse } from "@bb/server-contract";
 import { systemConfigQueryKey } from "../queries/query-keys";
 
-export interface HydrateSystemConfigCacheArgs {
-  config: SystemConfigResponse;
-  queryClient: QueryClient;
-}
-
-export function hydrateSystemConfigCache(
-  args: HydrateSystemConfigCacheArgs,
-): void {
-  args.queryClient.setQueryData(systemConfigQueryKey(), args.config);
-}
-
-export interface KeyboardSettingsCacheTransaction {
+interface KeyboardSettingsCacheTransaction {
   previous: SystemConfigResponse | undefined;
+}
+
+export function markSystemConfigStale(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({
+    exact: true,
+    queryKey: systemConfigQueryKey(),
+    refetchType: "none",
+  });
 }
 
 interface BeginKeyboardSettingsCacheTransactionArgs {
@@ -57,4 +54,18 @@ export function rollbackKeyboardSettingsCacheTransaction({
 }: RollbackKeyboardSettingsCacheTransactionArgs): void {
   if (transaction?.previous === undefined) return;
   queryClient.setQueryData(systemConfigQueryKey(), transaction.previous);
+}
+
+export function readCachedStreamerMode(
+  queryClient: QueryClient,
+): boolean | undefined {
+  return queryClient.getQueryData<SystemConfigResponse>(systemConfigQueryKey())
+    ?.generalSettings.streamerMode;
+}
+
+export function readCachedProviderOrder(
+  queryClient: QueryClient,
+): readonly string[] | undefined {
+  return queryClient.getQueryData<SystemConfigResponse>(systemConfigQueryKey())
+    ?.generalSettings.providerOrder;
 }

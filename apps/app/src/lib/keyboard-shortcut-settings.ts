@@ -1,18 +1,19 @@
+import { shortcutsConflict } from "./plugin-command-keybindings";
 import {
   APP_COMMAND_IDS,
   QUESTION_SELECT_APP_COMMAND_IDS,
   isAppKeybindingAvailableForClient,
   isMacKeyboardPlatform,
   normalizeAppShortcutInputKey,
-  type AppCommandId,
+  type KeyboardCommandId,
+  type AppDefaultKeybindings,
   type AppKeybindingOverrides,
-  type AppKeybindings,
   type AppShortcut,
   type AppShortcutInput,
 } from "@bb/domain";
 
 const MODIFIER_KEYS = new Set(["Alt", "Control", "Meta", "OS", "Shift"]);
-const QUESTION_COMMANDS = new Set<AppCommandId>(
+const QUESTION_COMMANDS = new Set<KeyboardCommandId>(
   QUESTION_SELECT_APP_COMMAND_IDS,
 );
 
@@ -59,7 +60,7 @@ export function areAppShortcutsEqual(
 }
 
 export function canAssignAppShortcut(
-  command: AppCommandId,
+  command: KeyboardCommandId,
   shortcut: AppShortcut,
 ): boolean {
   return (
@@ -73,33 +74,49 @@ export function canAssignAppShortcut(
 }
 
 export function getCommandShortcut(
-  defaults: AppKeybindings,
+  defaults: AppDefaultKeybindings,
   overrides: AppKeybindingOverrides,
-  command: AppCommandId,
+  command: KeyboardCommandId,
   isDesktop: boolean,
   platform: string,
 ): AppShortcut | null {
   const isMac = isMacKeyboardPlatform(platform);
   let defaultShortcut: AppShortcut | null = null;
+  let available = false;
   for (let index = defaults.length - 1; index >= 0; index -= 1) {
     const binding = defaults[index];
     if (
       binding?.command === command &&
       isAppKeybindingAvailableForClient(binding, { isDesktop, isMac })
     ) {
+      available = true;
       defaultShortcut = binding.shortcut;
       break;
     }
   }
-  if (defaultShortcut === null) return null;
+  if (!available) return null;
   const override = overrides.find((candidate) => candidate.command === command);
   return override === undefined ? defaultShortcut : override.shortcut;
 }
 
+export function isAppCommandAvailableForClient(
+  defaults: AppDefaultKeybindings,
+  command: KeyboardCommandId,
+  isDesktop: boolean,
+  platform: string,
+): boolean {
+  const isMac = isMacKeyboardPlatform(platform);
+  return defaults.some(
+    (binding) =>
+      binding.command === command &&
+      isAppKeybindingAvailableForClient(binding, { isDesktop, isMac }),
+  );
+}
+
 export function setCommandShortcutOverride(
-  defaults: AppKeybindings,
+  defaults: AppDefaultKeybindings,
   overrides: AppKeybindingOverrides,
-  command: AppCommandId,
+  command: KeyboardCommandId,
   shortcut: AppShortcut | null,
   isDesktop: boolean,
   platform: string,
@@ -123,19 +140,31 @@ export function setCommandShortcutOverride(
   } else {
     byCommand.set(command, shortcut);
   }
-  return APP_COMMAND_IDS.flatMap((candidate) => {
+  return [
+    ...new Set<KeyboardCommandId>([
+      ...APP_COMMAND_IDS,
+      ...[...byCommand.keys()].sort(),
+    ]),
+  ].flatMap((candidate) => {
     if (!byCommand.has(candidate)) return [];
     return [{ command: candidate, shortcut: byCommand.get(candidate) ?? null }];
   });
 }
 
-export function getShortcutConflicts(
-  defaults: AppKeybindings,
+export function resetCommandShortcutOverride(
   overrides: AppKeybindingOverrides,
-  command: AppCommandId,
+  command: KeyboardCommandId,
+): AppKeybindingOverrides {
+  return overrides.filter((override) => override.command !== command);
+}
+
+export function getShortcutConflicts(
+  defaults: AppDefaultKeybindings,
+  overrides: AppKeybindingOverrides,
+  command: KeyboardCommandId,
   isDesktop: boolean,
   platform: string,
-): AppCommandId[] {
+): KeyboardCommandId[] {
   const shortcut = getCommandShortcut(
     defaults,
     overrides,
@@ -144,18 +173,20 @@ export function getShortcutConflicts(
     platform,
   );
   if (shortcut === null) return [];
-  return APP_COMMAND_IDS.filter((candidate) => {
-    if (candidate === command) return false;
-    const candidateShortcut = getCommandShortcut(
-      defaults,
-      overrides,
-      candidate,
-      isDesktop,
-      platform,
-    );
-    return (
-      candidateShortcut !== null &&
-      areAppShortcutsEqual(shortcut, candidateShortcut)
-    );
-  });
+  return [...new Set(defaults.map((binding) => binding.command))].filter(
+    (candidate) => {
+      if (candidate === command) return false;
+      const candidateShortcut = getCommandShortcut(
+        defaults,
+        overrides,
+        candidate,
+        isDesktop,
+        platform,
+      );
+      return (
+        candidateShortcut !== null &&
+        shortcutsConflict(shortcut, candidateShortcut, platform)
+      );
+    },
+  );
 }

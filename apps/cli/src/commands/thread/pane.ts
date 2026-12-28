@@ -6,7 +6,11 @@ import {
   resolveContextThreadId,
   resolveExplicitIdFlag,
 } from "../../context-env.js";
-import { outputJson, printContextLabel, type ResolvedId } from "../helpers.js";
+import {
+  outputJson,
+  printThreadContextLabel,
+  type ResolvedId,
+} from "../helpers.js";
 
 interface ThreadPaneCommandOptions {
   json?: boolean;
@@ -35,9 +39,12 @@ export function registerPaneCommand(
 ): void {
   parent
     .command("pane")
-    .description("Maximize or restore a thread pane in connected BB apps")
-    .usage("<maximize|restore|toggle> [id] [options]")
-    .argument("<action>", "Pane action: maximize, restore, or toggle")
+    .description("Control an open thread pane in connected BB apps")
+    .usage("<maximize|restore|toggle|spotlight|clear-spotlight> [id] [options]")
+    .argument(
+      "<action>",
+      "Pane action: maximize, restore, toggle, spotlight, or clear-spotlight",
+    )
     .argument("[id]", "Thread ID. Omit inside a BB thread.")
     .option("--json", "Print machine-readable JSON output")
     .action(
@@ -62,7 +69,7 @@ export function registerPaneCommand(
           ) {
             return;
           }
-          printContextLabel(target, "Thread", "BB_THREAD_ID", opts);
+          printThreadContextLabel(target);
           console.log(`Thread: ${target.id}`);
           console.log(`Pane action: ${paneAction}`);
           console.log(`Delivered: ${result.delivered}`);

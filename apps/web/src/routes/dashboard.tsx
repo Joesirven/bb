@@ -1,16 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  ArrowUpRight01Icon,
-  GithubIcon,
-  MoreHorizontalIcon,
-  PlusSignIcon,
-} from "@hugeicons/core-free-icons";
-import { MAX_SERVERS_PER_ACCOUNT } from "@bb/connect-db";
+import ArrowUpRight01Icon from "@hugeicons/core-free-icons/ArrowUpRight01Icon";
+import GithubIcon from "@hugeicons/core-free-icons/GithubIcon";
+import MoreHorizontalIcon from "@hugeicons/core-free-icons/MoreHorizontalIcon";
+import PlusSignIcon from "@hugeicons/core-free-icons/PlusSignIcon";
+import { MAX_PER_ACCOUNT } from "@bb/connect-db";
 import type { HandleValidationError, LabelAvailability } from "@bb/connect-db";
 import appCss from "../styles.css?url";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 import {
   checkAvailabilityFn,
@@ -23,16 +23,17 @@ import {
   getDashboard,
 } from "@/server/fns";
 import type { IssuedCode, MachineSummary, ServerSummary } from "@/server/api";
-import bbIcon from "../assets/bb-icon.png";
 import { DASHBOARD_PATH, connectReturnTo } from "@/lib/connect-return-to";
+import {
+  dashboardRefreshIntervalMs,
+  visibleServerPanel,
+  type ServerPanel,
+} from "@/lib/dashboard-live-state";
 
 interface DashboardSearch {
   returnTo?: string;
 }
 
-// Absent means absent: never surface the literal strings "null"/"undefined" (or
-// empty) as a return target, and omit the key entirely when there is none so the
-// router never re-serializes `?returnTo=null` back into the URL.
 function validateDashboardSearch(
   search: Record<string, unknown>,
 ): DashboardSearch {
@@ -63,12 +64,15 @@ type ServerState = Extract<
   { authed: true }
 >;
 
-/* ── layout shell ─────────────────────────────────────────────────── */
-
 function BrandRow() {
   return (
     <div className="mb-[18px] flex items-center gap-2.5">
-      <img src={bbIcon} alt="bb" className="h-[30px] w-[30px] rounded-lg" />
+      {}
+      <span
+        role="img"
+        aria-label="bb"
+        className="bb-mark h-[30px] w-[30px] rounded-lg"
+      />
       <div className="leading-tight">
         <b className="block text-sm font-semibold">bb connect</b>
         <span className="text-xs text-muted-foreground">
@@ -82,7 +86,6 @@ function BrandRow() {
 const SHELL_WIDTH = {
   sm: "max-w-[430px]",
   md: "max-w-[480px]",
-  lg: "max-w-[530px]",
 } as const;
 
 function Shell({
@@ -131,8 +134,6 @@ function WebCard({
   );
 }
 
-/* ── small primitives ─────────────────────────────────────────────── */
-
 function StatusDot({ state }: { state: "online" | "offline" | "new" }) {
   return (
     <span
@@ -169,9 +170,6 @@ function CopyButton({
       size="sm"
       disabled={disabled}
       onClick={() => {
-        // Copy has a failure path: locked-down / insecure contexts reject the
-        // write, so fall back to asking the user to press ⌘C instead of
-        // silently doing nothing.
         navigator.clipboard.writeText(text).then(
           () => {
             setState("copied");
@@ -234,8 +232,6 @@ function GithubMark() {
   return <HugeiconsIcon icon={GithubIcon} className="size-4" aria-hidden />;
 }
 
-/* ── formatting + copy ────────────────────────────────────────────── */
-
 function relativeTime(ms: number): string {
   const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (secs < 60) return "just now";
@@ -290,8 +286,6 @@ function claimErrorCopy(err: string, max: number): string {
   }
 }
 
-/* ── auth actions ─────────────────────────────────────────────────── */
-
 async function signInWithGithub(returnTo: string | undefined) {
   const callbackURL =
     connectReturnTo(returnTo, window.location.origin) ?? DASHBOARD_PATH;
@@ -304,9 +298,35 @@ async function signInWithGithub(returnTo: string | undefined) {
   if (data.url) window.location.href = data.url;
 }
 
+type EmailAuthMode = "sign-in" | "sign-up";
+
+function authResponseMessage(value: unknown): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (!("message" in value) || typeof value.message !== "string") return null;
+  return value.message;
+}
+
+async function authenticateWithEmail(input: {
+  email: string;
+  mode: EmailAuthMode;
+  name: string;
+  password: string;
+}): Promise<string | null> {
+  const body =
+    input.mode === "sign-up"
+      ? { email: input.email, name: input.name, password: input.password }
+      : { email: input.email, password: input.password };
+  const response = await fetch(`/api/auth/${input.mode}/email`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const responseBody: unknown = await response.json().catch(() => null);
+  if (response.ok) return null;
+  return authResponseMessage(responseBody) ?? "Could not authenticate";
+}
+
 async function signOut() {
-  // better-auth requires the JSON content-type (else 415) and a JSON body
-  // (an empty body makes it 500); the browser supplies the Origin it checks.
   await fetch("/api/auth/sign-out", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -314,8 +334,6 @@ async function signOut() {
   });
   window.location.href = "/dashboard";
 }
-
-/* ── root ─────────────────────────────────────────────────────────── */
 
 function Home() {
   const data = Route.useLoaderData();
@@ -327,14 +345,61 @@ function Home() {
     if (returnTo) window.location.assign(returnTo);
   }, [data.authed, search.returnTo]);
 
-  if (!data.authed) return <SignInView returnTo={search.returnTo} />;
-  if (!data.handle) return <ClaimView baseDomain={data.baseDomain} />;
+  if (!data.authed)
+    return (
+      <SignInView
+        emailPasswordEnabled={data.emailPasswordEnabled}
+        returnTo={search.returnTo}
+      />
+    );
+  if (!data.handle)
+    return <ClaimView serverUrlTemplate={data.serverUrlTemplate} />;
   return <AccountDashboard state={data} />;
 }
 
-/* ── W1: sign in ──────────────────────────────────────────────────── */
+function SignInView({
+  emailPasswordEnabled,
+  returnTo,
+}: {
+  emailPasswordEnabled: boolean;
+  returnTo: string | undefined;
+}) {
+  const [mode, setMode] = useState<EmailAuthMode>("sign-in");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
-function SignInView({ returnTo }: { returnTo: string | undefined }) {
+  const submitEmail = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmedName = name.trim();
+    if (mode === "sign-up" && !trimmedName) {
+      setError("Enter your name");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const authError = await authenticateWithEmail({
+        email: email.trim(),
+        mode,
+        name: trimmedName,
+        password,
+      });
+      if (authError) {
+        setError(authError);
+        return;
+      }
+      window.location.href =
+        connectReturnTo(returnTo, window.location.origin) ?? DASHBOARD_PATH;
+    } catch {
+      setError("Could not reach the authentication service");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <Shell>
       <WebCard>
@@ -343,25 +408,110 @@ function SignInView({ returnTo }: { returnTo: string | undefined }) {
           Give your bb a private URL and open it from any browser. Your code and
           data never leave your machine.
         </p>
+        {emailPasswordEnabled ? (
+          <>
+            <form
+              className="space-y-3"
+              onSubmit={(event) => void submitEmail(event)}
+            >
+              {mode === "sign-up" ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor="auth-name">Name</Label>
+                  <Input
+                    id="auth-name"
+                    autoComplete="name"
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    disabled={submitting}
+                    required
+                  />
+                </div>
+              ) : null}
+              <div className="space-y-1.5">
+                <Label htmlFor="auth-email">Email</Label>
+                <Input
+                  id="auth-email"
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  disabled={submitting}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="auth-password">Password</Label>
+                <Input
+                  id="auth-password"
+                  type="password"
+                  autoComplete={
+                    mode === "sign-up" ? "new-password" : "current-password"
+                  }
+                  value={password}
+                  onChange={(event) => setPassword(event.target.value)}
+                  disabled={submitting}
+                  minLength={8}
+                  required
+                />
+              </div>
+              {error ? (
+                <p className="text-sm text-destructive" role="alert">
+                  {error}
+                </p>
+              ) : null}
+              <Button
+                className="w-full justify-center py-[11px]"
+                type="submit"
+                disabled={submitting}
+              >
+                {submitting
+                  ? "Working…"
+                  : mode === "sign-up"
+                    ? "Create local account"
+                    : "Sign in with email"}
+              </Button>
+            </form>
+            <p className="mt-3 text-center text-xs text-muted-foreground">
+              {mode === "sign-in"
+                ? "New to this local Cloud?"
+                : "Already registered?"}{" "}
+              <button
+                className="font-medium text-foreground underline-offset-2 hover:underline"
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setError(null);
+                  setMode(mode === "sign-in" ? "sign-up" : "sign-in");
+                }}
+              >
+                {mode === "sign-in" ? "Create an account" : "Sign in"}
+              </button>
+            </p>
+            <div className="my-4 flex items-center gap-3 text-xs text-subtle-foreground">
+              <span className="h-px flex-1 bg-border" />
+              or
+              <span className="h-px flex-1 bg-border" />
+            </div>
+          </>
+        ) : null}
         <Button
           className="w-full justify-center py-[11px]"
+          type="button"
           onClick={() => void signInWithGithub(returnTo)}
         >
           <GithubMark />
           Continue with GitHub
         </Button>
         <p className="mt-3 text-center text-xs text-subtle-foreground">
-          Up to {MAX_SERVERS_PER_ACCOUNT} servers per account
+          Up to {MAX_PER_ACCOUNT} servers per account
         </p>
       </WebCard>
     </Shell>
   );
 }
 
-/* ── shared claim field (W2 handle + M2 label) ────────────────────── */
-
 function ClaimField({
-  baseDomain,
+  serverUrlTemplate,
   initial = "",
   autoFocus,
   previewLead = "Your bb will live at",
@@ -371,7 +521,7 @@ function ClaimField({
   cancelLabel = "Cancel",
   layout,
 }: {
-  baseDomain: string;
+  serverUrlTemplate: string;
   initial?: string;
   autoFocus?: boolean;
   previewLead?: string;
@@ -409,7 +559,8 @@ function ClaimField({
 
   const error = submitError ?? (avail ? availabilityCopy(avail) : null);
   const canSubmit = !busy && !!label && (avail?.available ?? false);
-  const preview = `https://${label || "you"}.${baseDomain}`;
+  const preview = serverUrlTemplate.replace("{label}", label || "you");
+  const addressSuffix = serverUrlTemplate.split("{label}")[1] ?? "";
 
   async function submit() {
     if (!canSubmit) return;
@@ -434,7 +585,7 @@ function ClaimField({
   return (
     <div>
       <div className="flex items-center overflow-hidden rounded-lg border border-border bg-card focus-within:ring-1 focus-within:ring-ring">
-        {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
+        {/* oxlint-disable-next-line jsx-a11y/no-autofocus */}
         <input
           value={value}
           autoFocus={autoFocus}
@@ -448,7 +599,7 @@ function ClaimField({
           aria-label="Address"
         />
         <span className="pr-3 font-mono text-sm text-subtle-foreground">
-          .{baseDomain}
+          {addressSuffix}
         </span>
       </div>
       <p className="mt-2.5 text-xs text-muted-foreground">
@@ -472,9 +623,7 @@ function ClaimField({
   );
 }
 
-/* ── W2: claim handle ─────────────────────────────────────────────── */
-
-function ClaimView({ baseDomain }: { baseDomain: string }) {
+function ClaimView({ serverUrlTemplate }: { serverUrlTemplate: string }) {
   const router = useRouter();
   return (
     <Shell>
@@ -488,9 +637,11 @@ function ClaimView({ baseDomain }: { baseDomain: string }) {
         </p>
         <ClaimField
           layout="card"
-          baseDomain={baseDomain}
+          serverUrlTemplate={serverUrlTemplate}
           buildSubmitLabel={(l) =>
-            l ? `Claim ${l}.${baseDomain}` : "Claim your address"
+            l
+              ? `Claim ${serverUrlTemplate.replace("{label}", l).replace(/^https?:\/\//u, "")}`
+              : "Claim your address"
           }
           onClaim={async (label) => {
             const r = await claimHandleFn({ data: label });
@@ -498,15 +649,13 @@ function ClaimView({ baseDomain }: { baseDomain: string }) {
               await router.invalidate();
               return null;
             }
-            return claimErrorCopy(r.error, MAX_SERVERS_PER_ACCOUNT);
+            return claimErrorCopy(r.error, MAX_PER_ACCOUNT);
           }}
         />
       </WebCard>
     </Shell>
   );
 }
-
-/* ── setup-mode code panel (W2b first-run + M2 beat 2) ────────────── */
 
 function SetupCodePanel({
   serverId,
@@ -515,7 +664,6 @@ function SetupCodePanel({
 }: {
   serverId: string | undefined;
   waitingText: string;
-  /** Drop the top divider above the waiting line when already inside a box (dialog / inline panel). */
   compact?: boolean;
 }) {
   const [code, setCode] = useState<IssuedCode | null>(null);
@@ -530,7 +678,6 @@ function SetupCodePanel({
     void fetchCode();
   }, [fetchCode]);
 
-  // Re-mint in place when the shown code expires.
   useEffect(() => {
     if (!code) return;
     const t = setTimeout(
@@ -581,12 +728,9 @@ function SetupCodePanel({
   );
 }
 
-/* ── re-pair code disclosure ──────────────────────────────────────── */
-
 function RepairCodeBlock({ serverId }: { serverId: string }) {
   const [code, setCode] = useState<IssuedCode | null>(null);
   useEffect(() => {
-    // "Pair again" always mints fresh (reuse: false).
     void createCodeFn({ data: { serverId, reuse: false } }).then((r) => {
       if ("code" in r) setCode(r);
     });
@@ -603,15 +747,12 @@ function RepairCodeBlock({ serverId }: { serverId: string }) {
   );
 }
 
-/* ── disconnect / remove confirm ──────────────────────────────────── */
-
 function ConfirmServerAction({
   server,
   mode,
   onCancel,
 }: {
   server: ServerSummary;
-  /** "disconnect" revokes a live credential (row survives); "remove" deletes a never-paired row. */
   mode: "disconnect" | "remove";
   onCancel: () => void;
 }) {
@@ -660,8 +801,6 @@ function ConfirmServerAction({
   );
 }
 
-/* ── row overflow menu ────────────────────────────────────────────── */
-
 function RowMenu({
   items,
 }: {
@@ -677,8 +816,6 @@ function RowMenu({
         )}
         aria-label="More"
         onClick={(e) => {
-          // The row is a link / click target; keep the button's own click from
-          // navigating or toggling the row's panel.
           e.preventDefault();
           e.stopPropagation();
           setOpen((v) => !v);
@@ -722,24 +859,18 @@ function RowMenu({
   );
 }
 
-/* ── server row — one row per bb, the row is the link ─────────────── */
-
 function ServerRow({
   server,
-  baseDomain,
   autoPair,
 }: {
   server: ServerSummary;
-  baseDomain: string;
-  /** First-run: the sole never-paired bb opens its pair panel by default. */
   autoPair?: boolean;
 }) {
-  // A connected row toggles the re-pair panel; a never-paired row toggles its
-  // setup panel. `panel` tracks which (if any) is showing under this row.
-  const [panel, setPanel] = useState<"none" | "setup" | "repair">(
+  const [panel, setPanel] = useState<ServerPanel>(
     autoPair && !server.connected ? "setup" : "none",
   );
   const [confirm, setConfirm] = useState<"disconnect" | "remove" | null>(null);
+  const visiblePanel = visibleServerPanel(server.connected, panel);
 
   const url = server.serverUrl;
   const copyUrl = () => void navigator.clipboard.writeText(url).catch(() => {});
@@ -760,8 +891,6 @@ function ServerRow({
       ]
     : [
         { label: "Copy URL", onSelect: copyUrl },
-        // The primary bb (subdomain === handle) is the account's identity and
-        // can't be removed; only never-paired secondaries offer Remove.
         ...(server.isPrimary
           ? []
           : [
@@ -780,10 +909,7 @@ function ServerRow({
       </span>
       <span className="min-w-0">
         <span className="block truncate font-mono text-sm font-medium leading-tight">
-          {server.subdomain}
-          <span className="font-normal text-subtle-foreground">
-            .{baseDomain}
-          </span>
+          {server.serverUrl.replace(/^https?:\/\//u, "")}
         </span>
         <span className="mt-px block text-xs text-muted-foreground">
           {server.online ? (
@@ -799,7 +925,7 @@ function ServerRow({
             <>
               Not set up ·{" "}
               <span className="text-foreground underline underline-offset-2">
-                {panel === "setup" ? "hide code" : "get connect code"}
+                {visiblePanel === "setup" ? "hide code" : "get connect code"}
               </span>
             </>
           )}
@@ -850,9 +976,9 @@ function ServerRow({
         </div>
       )}
 
-      {panel !== "none" && (
+      {visiblePanel !== "none" && (
         <div className="mb-2 ml-9 mr-2 rounded-[10px] border border-border bg-surface-recessed p-3.5">
-          {panel === "setup" ? (
+          {visiblePanel === "setup" ? (
             <SetupCodePanel
               serverId={server.id}
               compact
@@ -874,8 +1000,6 @@ function ServerRow({
     </>
   );
 }
-
-/* ── M2: connect another bb dialog ────────────────────────────────── */
 
 function ConnectAnotherDialog({
   state,
@@ -919,7 +1043,7 @@ function ConnectAnotherDialog({
           <ClaimField
             layout="dialog"
             autoFocus
-            baseDomain={state.baseDomain}
+            serverUrlTemplate={state.serverUrlTemplate}
             initial={`${state.handle}-desktop`}
             previewLead="This bb will live at"
             buildSubmitLabel={(l) => `Claim ${l || "…"}`}
@@ -940,7 +1064,7 @@ function ConnectAnotherDialog({
           <h4 className="mb-1.5 text-[15px] font-semibold">Pair the new bb</h4>
           <p className="mb-2.5 text-sm text-muted-foreground">
             <code className="font-mono text-xs text-foreground">
-              {server.subdomain}.{state.baseDomain}
+              {server.serverUrl.replace(/^https?:\/\//u, "")}
             </code>{" "}
             is reserved for it.
           </p>
@@ -959,8 +1083,6 @@ function ConnectAnotherDialog({
     </Overlay>
   );
 }
-
-/* ── footer ───────────────────────────────────────────────────────── */
 
 function AccountFooter({ state }: { state: ServerState }) {
   const gh = state.githubLogin
@@ -996,27 +1118,22 @@ function AccountFooter({ state }: { state: ServerState }) {
   );
 }
 
-/* ── account dashboard — one list for 1..N bbs ────────────────────── */
-
 function AccountDashboard({ state }: { state: ServerState }) {
   const router = useRouter();
   const [connectOpen, setConnectOpen] = useState(false);
   const [pendingId, setPendingId] = useState<string | null>(null);
 
   const single = state.servers.length === 1;
-  // Poll whenever any bb is still unpaired (first run, or a just-claimed row
-  // waiting for its machine) so the row flips to Online without a manual reload.
-  const waiting =
-    state.servers.some((s: ServerSummary) => !s.connected) ||
-    (connectOpen && pendingId != null);
+  const refreshIntervalMs = dashboardRefreshIntervalMs(
+    state.servers,
+    pendingId,
+  );
 
   useEffect(() => {
-    if (!waiting) return;
-    const id = setInterval(() => void router.invalidate(), 3000);
+    const id = setInterval(() => void router.invalidate(), refreshIntervalMs);
     return () => clearInterval(id);
-  }, [waiting, router]);
+  }, [refreshIntervalMs, router]);
 
-  // Self-close the connect dialog once the new server pairs.
   useEffect(() => {
     if (pendingId == null) return;
     if (
@@ -1033,8 +1150,6 @@ function AccountDashboard({ state }: { state: ServerState }) {
       onClose={() => {
         setConnectOpen(false);
         setPendingId(null);
-        // A claim may have created a still-offline row; refetch so the list
-        // reflects it (e.g. after "Do this later").
         void router.invalidate();
       }}
       onServerCreated={(id) => setPendingId(id)}
@@ -1052,7 +1167,7 @@ function AccountDashboard({ state }: { state: ServerState }) {
 
   return (
     <Shell top width="md" footer={<AccountFooter state={state} />}>
-      {/* Tight padding so each row is a full-bleed, rounded hover target. */}
+      {}
       <div className="rounded-xl border border-border bg-card p-2 shadow-sm">
         <div className="flex items-center px-1.5 pb-1.5 pl-3 pt-1.5">
           <h3 className="flex-1 text-[17px] font-semibold tracking-tight">
@@ -1067,12 +1182,7 @@ function AccountDashboard({ state }: { state: ServerState }) {
           </button>
         </div>
         {state.servers.map((s: ServerSummary) => (
-          <ServerRow
-            key={s.id}
-            server={s}
-            baseDomain={state.baseDomain}
-            autoPair={single}
-          />
+          <ServerRow key={s.id} server={s} autoPair={single} />
         ))}
       </div>
       <div className="mt-3 rounded-xl border border-border bg-card p-2 shadow-sm">
@@ -1115,10 +1225,9 @@ function AccountDashboard({ state }: { state: ServerState }) {
                 <span className="min-w-0 flex-1">
                   {machine.subdomain !== null ? (
                     <span className="block truncate font-mono text-sm font-medium leading-tight">
-                      {machine.subdomain}
-                      <span className="font-normal text-subtle-foreground">
-                        .{state.baseDomain}
-                      </span>
+                      {state.serverUrlTemplate
+                        .replace("{label}", machine.subdomain)
+                        .replace(/^https?:\/\//u, "")}
                     </span>
                   ) : (
                     <span className="block truncate text-sm font-medium leading-tight">

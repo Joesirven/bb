@@ -1,61 +1,38 @@
 import { describe, expect, it } from "vitest";
 import {
   resolveAutomationBreadcrumbs,
+  resolvePluginsWorkspaceHeaderMeta,
+  resolveSkillsWorkspaceHeaderMeta,
   resolveToolsBreadcrumbs,
-  TOOLS_NAV_ITEMS,
 } from "@/components/tools/tools-navigation";
 
 describe("resolveToolsBreadcrumbs", () => {
-  it("uses one section identity contract for navigation and page chrome", () => {
-    expect(
-      TOOLS_NAV_ITEMS.map(({ id, label, icon, to }) => ({
-        id,
-        label,
-        icon,
-        to,
-      })),
-    ).toEqual([
-      {
-        id: "plugins",
-        label: "Plugins",
-        icon: "ElectricPlugs",
-        to: "/tools/plugins",
-      },
-      { id: "skills", label: "Skills", icon: "Zap", to: "/tools/skills" },
-    ]);
-  });
-
   it("includes the selected collection tab", () => {
-    expect(resolveToolsBreadcrumbs("/tools/skills")).toEqual([
-      { label: "Skills", to: "/tools/skills" },
+    expect(resolveToolsBreadcrumbs("/skills")).toEqual([
+      { label: "Skills", to: "/skills" },
       { label: "Browse" },
     ]);
-    expect(resolveToolsBreadcrumbs("/tools/skills", "?view=library")).toEqual([
-      { label: "Skills", to: "/tools/skills" },
-      { label: "Library" },
+    expect(resolveToolsBreadcrumbs("/skills", "?view=library")).toEqual([
+      { label: "Skills", to: "/skills" },
+      { label: "My skills" },
     ]);
-    expect(resolveToolsBreadcrumbs("/tools/plugins")).toEqual([
-      { label: "Plugins", to: "/tools/plugins" },
+    expect(resolveToolsBreadcrumbs("/plugins")).toEqual([
+      { label: "Plugins", to: "/plugins" },
       { label: "Browse" },
     ]);
-    expect(
-      resolveToolsBreadcrumbs("/tools/plugins", "?view=installed"),
-    ).toEqual([
-      { label: "Plugins", to: "/tools/plugins" },
+    expect(resolveToolsBreadcrumbs("/plugins", "?view=create")).toEqual([
+      { label: "Plugins", to: "/plugins" },
+      { label: "Create a plugin" },
+    ]);
+    expect(resolveToolsBreadcrumbs("/plugins", "?view=installed")).toEqual([
+      { label: "Plugins", to: "/plugins" },
       { label: "Installed" },
     ]);
   });
 
-  it("resolves literal browse paths as Browse, not as a resource named browse", () => {
-    // /tools/plugins/:pluginId also matches /tools/plugins/browse, so if the
-    // detail patterns are tested first this reads "Plugins / Installed /
-    // browse" and the document title becomes "browse · Plugins".
-    expect(resolveToolsBreadcrumbs("/tools/plugins/browse")).toEqual([
-      { label: "Plugins", to: "/tools/plugins" },
-      { label: "Browse" },
-    ]);
-    expect(resolveToolsBreadcrumbs("/tools/skills/registry")).toEqual([
-      { label: "Skills", to: "/tools/skills" },
+  it("resolves the Skills registry path as Browse", () => {
+    expect(resolveToolsBreadcrumbs("/skills/registry")).toEqual([
+      { label: "Skills", to: "/skills" },
       { label: "Browse" },
     ]);
   });
@@ -63,34 +40,38 @@ describe("resolveToolsBreadcrumbs", () => {
   it("makes every detail ancestor clickable and keeps the resource passive", () => {
     expect(
       resolveToolsBreadcrumbs(
-        "/tools/skills/library/skill_abc123",
+        "/skills/library/skill_abc123",
         "",
         "Example Skill",
       ),
     ).toEqual([
-      { label: "Skills", to: "/tools/skills" },
-      { label: "Library", to: "/tools/skills?view=library" },
+      { label: "Skills", to: "/skills" },
+      { label: "My skills", to: "/skills?view=library" },
       { label: "Example Skill" },
     ]);
     expect(
       resolveToolsBreadcrumbs(
-        "/tools/skills/registry/vercel-labs%2Fskills%2Ffind-skills",
+        "/skills/registry/vercel-labs%2Fskills%2Ffind-skills",
       ),
     ).toEqual([
-      { label: "Skills", to: "/tools/skills" },
-      { label: "Browse", to: "/tools/skills/registry" },
+      { label: "Skills", to: "/skills" },
+      { label: "Browse", to: "/skills/registry" },
       { label: "find-skills" },
     ]);
-    expect(resolveToolsBreadcrumbs("/tools/plugins/ui-patterns")).toEqual([
-      { label: "Plugins", to: "/tools/plugins" },
-      { label: "Installed", to: "/tools/plugins?view=installed" },
+    expect(resolveToolsBreadcrumbs("/plugins/ui-patterns")).toEqual([
+      { label: "Plugins", to: "/plugins" },
+      { label: "Browse", to: "/plugins" },
       { label: "ui-patterns" },
     ]);
     expect(
-      resolveToolsBreadcrumbs("/tools/plugins/ui-patterns", "", "UI Patterns"),
+      resolveToolsBreadcrumbs(
+        "/plugins/ui-patterns",
+        "?view=installed",
+        "UI Patterns",
+      ),
     ).toEqual([
-      { label: "Plugins", to: "/tools/plugins" },
-      { label: "Installed", to: "/tools/plugins?view=installed" },
+      { label: "Plugins", to: "/plugins" },
+      { label: "Installed", to: "/settings/plugins" },
       { label: "UI Patterns" },
     ]);
     expect(
@@ -176,5 +157,41 @@ describe("resolveAutomationBreadcrumbs", () => {
     expect(
       resolveAutomationBreadcrumbs("/plugins/simple-notes/simple-notes"),
     ).toBeNull();
+  });
+});
+
+describe("resource workspace headers", () => {
+  it("gives Plugins ownership of only the Plugins header", () => {
+    expect(
+      resolvePluginsWorkspaceHeaderMeta(
+        "/plugins?view=installed".split("?")[0]!,
+      ),
+    ).toEqual({ kind: "section-title", title: "Plugins" });
+    expect(resolvePluginsWorkspaceHeaderMeta("/skills/registry")).toBeNull();
+  });
+
+  it("gives Skills ownership of only the Skills header", () => {
+    expect(resolveSkillsWorkspaceHeaderMeta("/skills/registry")).toEqual({
+      kind: "section-title",
+      title: "Skills",
+    });
+    expect(resolveSkillsWorkspaceHeaderMeta("/plugins")).toBeNull();
+  });
+
+  it("keeps plugin creation inside the Plugins header", () => {
+    expect(
+      resolvePluginsWorkspaceHeaderMeta("/plugins", "?view=create"),
+    ).toEqual({
+      kind: "breadcrumbs",
+      breadcrumbs: [
+        { label: "Plugins", to: "/plugins" },
+        { label: "Create a plugin" },
+      ],
+    });
+  });
+
+  it("claims nothing outside either resource workspace", () => {
+    expect(resolvePluginsWorkspaceHeaderMeta("/")).toBeNull();
+    expect(resolveSkillsWorkspaceHeaderMeta("/")).toBeNull();
   });
 });

@@ -3,16 +3,7 @@ import {
   type PluginSettingsSectionSlot,
 } from "@/lib/plugin-slots";
 import { PluginSlotMount } from "./PluginSlotMount";
-import {
-  ResourceDetailPanel,
-  ResourceDetailConfigurationSection,
-} from "@bb/shared-ui/resource-list";
 
-/**
- * Plugin `settingsSection` slot mounts, rendered on that plugin's canonical
- * Plugins detail page below the host-rendered declarative form.
- * Each section is contained in its own per-plugin error boundary.
- */
 export function PluginSettingsSections({ pluginId }: { pluginId: string }) {
   const { settingsSections } = usePluginSlots();
   const sections = settingsSections.filter(
@@ -29,17 +20,20 @@ function PluginSettingsSectionList({
 }) {
   return (
     <div className="space-y-6" data-testid="plugin-settings-sections">
-      {sections.map((section) => (
-        <ResourceDetailConfigurationSection
-          key={`${section.pluginId}/${section.id}/${section.generation}`}
-          label={section.title ?? "Plugin settings"}
-        >
-          <ResourceDetailPanel surface="recessed" className="px-3 py-3">
-            {section.description !== undefined ? (
-              <p className="mb-3 text-xs leading-snug text-subtle-foreground/75">
+      {sections.map((section) => {
+        const key = `${section.pluginId}/${section.id}/${section.generation}`;
+        return (
+          <div key={key} className="space-y-3">
+            {section.title === undefined ? null : (
+              <h3 className="text-xs font-medium text-foreground">
+                {section.title}
+              </h3>
+            )}
+            {section.description === undefined ? null : (
+              <p className="text-xs leading-snug text-subtle-foreground/75">
                 {section.description}
               </p>
-            ) : null}
+            )}
             <PluginSlotMount
               pluginId={section.pluginId}
               slotKind="settingsSection"
@@ -47,9 +41,9 @@ function PluginSettingsSectionList({
             >
               <section.component />
             </PluginSlotMount>
-          </ResourceDetailPanel>
-        </ResourceDetailConfigurationSection>
-      ))}
+          </div>
+        );
+      })}
     </div>
   );
 }

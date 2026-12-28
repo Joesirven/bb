@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import type {
+  ExperimentalSidebarFooterDisclosureController,
+  PluginSidebarFooterActionContext,
+} from "@get-bb/plugin-sdk";
+import { getCollectedSidebarFooterItems } from "@get-bb/plugin-sdk/internal/plugin-app-collector";
+import { loadPluginApp } from "@get-bb/plugin-sdk/testing/app";
 import {
   collectPluginAppRegistrations,
   definePluginApp,
-  interpretPluginFrontends,
   isPluginAppDefinition,
 } from "./plugin-app-definition";
-import type { PluginFrontendRecord } from "./plugin-frontend";
-import type { PluginRegistrationSet } from "./plugin-slots";
 
 function Component() {
   return null;
@@ -24,6 +27,47 @@ describe("definePluginApp", () => {
   it("rejects a non-function setup", () => {
     expect(() => definePluginApp(undefined as unknown as () => void)).toThrow(
       /setup function/,
+    );
+  });
+});
+
+describe("collectPluginAppRegistrations — experimental_appOverlay", () => {
+  it("collects additive app overlays", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_appOverlay({
+        id: "office",
+        component: Component,
+      });
+    });
+
+    expect(collectPluginAppRegistrations(definition).appOverlays).toEqual([
+      { id: "office", component: Component },
+    ]);
+  });
+
+  it("rejects duplicate ids and malformed components", () => {
+    const duplicate = definePluginApp((app) => {
+      app.slots.experimental_appOverlay({
+        id: "office",
+        component: Component,
+      });
+      app.slots.experimental_appOverlay({
+        id: "office",
+        component: Component,
+      });
+    });
+    const malformed = definePluginApp((app) => {
+      app.slots.experimental_appOverlay({
+        id: "office",
+        component: null as never,
+      });
+    });
+
+    expect(() => collectPluginAppRegistrations(duplicate)).toThrow(
+      'duplicate id "office"',
+    );
+    expect(() => collectPluginAppRegistrations(malformed)).toThrow(
+      '"component" must be a React component function',
     );
   });
 });
@@ -60,8 +104,6 @@ describe("collectPluginAppRegistrations — experimental_threadHeaderAction", ()
     );
   });
 
-  // Ids from different slot kinds must not collide: a plugin can reasonably
-  // name its list and its header control the same thing.
   it("keeps ids independent from the thread-list slot", () => {
     const definition = definePluginApp((app) => {
       app.slots.experimental_threadList({
@@ -88,6 +130,37 @@ describe("collectPluginAppRegistrations — experimental_threadHeaderAction", ()
       } as never);
     });
     expect(() => collectPluginAppRegistrations(definition)).toThrow(/title/);
+  });
+});
+
+describe("collectPluginAppRegistrations — experimental_browserToolbarAction", () => {
+  it("collects a browser toolbar action", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_browserToolbarAction({
+        id: "annotate",
+        title: "Annotate",
+        component: Component,
+      });
+    });
+    expect(
+      collectPluginAppRegistrations(definition).browserToolbarActions,
+    ).toEqual([{ id: "annotate", title: "Annotate", component: Component }]);
+  });
+
+  it("rejects duplicate browser toolbar action ids", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_browserToolbarAction({
+        id: "annotate",
+        title: "One",
+        component: Component,
+      });
+      app.slots.experimental_browserToolbarAction({
+        id: "annotate",
+        title: "Two",
+        component: Component,
+      });
+    });
+    expect(() => collectPluginAppRegistrations(definition)).toThrow(/annotate/);
   });
 });
 
@@ -157,7 +230,341 @@ describe("collectPluginAppRegistrations — experimental_threadList", () => {
   });
 });
 
+describe("collectPluginAppRegistrations — experimental_floatingWindow", () => {
+  it("collects a floating window with its default size", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+        component: Component,
+        defaultSize: { width: 240, height: 120 },
+      });
+    });
+    const registrations = collectPluginAppRegistrations(definition);
+    expect(registrations.floatingWindows).toEqual([
+      {
+        id: "timer",
+        path: "timer",
+        component: Component,
+        defaultSize: { width: 240, height: 120 },
+      },
+    ]);
+  });
+
+  it("omits an absent defaultSize rather than storing undefined", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+        component: Component,
+      });
+    });
+    const [registration] = collectPluginAppRegistrations(
+      definition,
+    ).floatingWindows;
+    expect(registration).toEqual({
+      id: "timer",
+      path: "timer",
+      component: Component,
+    });
+    expect(Object.hasOwn(registration, "defaultSize")).toBe(false);
+  });
+
+  it("rejects two floating windows with the same id", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+        component: Component,
+      });
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer-two",
+        component: Component,
+      });
+    });
+    expect(() => collectPluginAppRegistrations(definition)).toThrow(/timer/);
+  });
+
+  it("rejects a path that would not be a valid URL segment", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer/nested",
+        component: Component,
+      });
+    });
+    expect(() => collectPluginAppRegistrations(definition)).toThrow(
+      /"path" must match/,
+    );
+  });
+
+  it("rejects a non-positive defaultSize", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+        component: Component,
+        defaultSize: { width: 0, height: 120 },
+      });
+    });
+    expect(() => collectPluginAppRegistrations(definition)).toThrow(
+      /"defaultSize"/,
+    );
+  });
+
+  it("rejects a missing component", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+      } as never);
+    });
+    expect(() => collectPluginAppRegistrations(definition)).toThrow();
+  });
+});
+
+describe("collectPluginAppRegistrations — experimental_sidebarFooter", () => {
+  it("collects actions and disclosures with live disclosure controls", () => {
+    let disclosure: ExperimentalSidebarFooterDisclosureController | null = null;
+    const onActivate = vi.fn();
+    const openPluginDetails = vi.fn();
+    const legacyRun = vi.fn(
+      ({ openSettings }: PluginSidebarFooterActionContext) => openSettings(),
+    );
+    const definition = definePluginApp((app) => {
+      app.experimental_sidebarFooter.register({
+        kind: "action",
+        id: "refresh",
+        label: "Refresh",
+        icon: "Refresh",
+        onActivate,
+      });
+      app.slots.sidebarFooterAction({
+        id: "legacy",
+        title: "Legacy action",
+        icon: "Bolt",
+        run: legacyRun,
+      });
+      disclosure = app.experimental_sidebarFooter.register({
+        kind: "disclosure",
+        id: "usage",
+        label: "Provider usage",
+        icon: "ChartColumn",
+        component: Component,
+      });
+    });
+
+    const registrations = collectPluginAppRegistrations(definition);
+    const sidebarFooterItems = getCollectedSidebarFooterItems(registrations);
+    expect(sidebarFooterItems).not.toBeNull();
+    if (sidebarFooterItems === null)
+      throw new Error("expected collected sidebar footer items");
+    expect(registrations.experimentalSidebarFooterItems).toHaveLength(2);
+    expect(registrations.experimentalSidebarFooterItems[0]).toMatchObject({
+      kind: "action",
+      id: "refresh",
+      label: "Refresh",
+      icon: "Refresh",
+      onActivate,
+    });
+    expect(registrations.experimentalSidebarFooterItems[1]).toMatchObject({
+      kind: "disclosure",
+      id: "usage",
+      label: "Provider usage",
+      icon: "ChartColumn",
+      component: Component,
+    });
+    expect(
+      sidebarFooterItems.map(({ source, id }) => ({
+        source,
+        id,
+      })),
+    ).toEqual([
+      { source: "experimental_sidebarFooter", id: "refresh" },
+      { source: "sidebarFooterAction", id: "legacy" },
+      { source: "experimental_sidebarFooter", id: "usage" },
+    ]);
+    const compatibilityItem = sidebarFooterItems[1];
+    expect(compatibilityItem?.kind).toBe("action");
+    if (compatibilityItem?.kind !== "action")
+      throw new Error("expected action");
+    compatibilityItem.onActivate({ openPluginDetails });
+    expect(legacyRun).toHaveBeenCalledOnce();
+    expect(openPluginDetails).toHaveBeenCalledOnce();
+
+    disclosure!.open();
+    const runtime = registrations.experimentalSidebarFooterItems[1]!.runtime;
+    expect(runtime.getSnapshot()).toMatchObject({
+      command: { kind: "open" },
+    });
+    const sequence = runtime.getSnapshot().command?.sequence;
+    expect(sequence).toBeTypeOf("number");
+    runtime.acknowledgeCommand(sequence!);
+    expect(runtime.getSnapshot().command).toBeNull();
+  });
+
+  it("shares ids with the compatibility footer-action surface", () => {
+    const definition = definePluginApp((app) => {
+      app.slots.sidebarFooterAction({
+        id: "usage",
+        title: "Legacy usage",
+        icon: "ChartColumn",
+        run: () => {},
+      });
+      app.experimental_sidebarFooter.register({
+        kind: "disclosure",
+        id: "usage",
+        label: "Usage",
+        icon: "ChartColumn",
+        component: Component,
+      });
+    });
+
+    expect(() => collectPluginAppRegistrations(definition)).toThrow(/usage/);
+  });
+
+  it("validates registrations at their boundaries", () => {
+    const definition = definePluginApp((app) => {
+      app.experimental_sidebarFooter.register({
+        kind: "disclosure",
+        id: "usage",
+        label: "Usage",
+        icon: "ChartColumn",
+        component: Component,
+      });
+    });
+    collectPluginAppRegistrations(definition);
+
+    const staleDefinition = definePluginApp((app) => {
+      app.experimental_sidebarFooter.register({
+        kind: "disclosure",
+        id: "usage",
+        label: "Usage",
+        icon: "ChartColumn",
+        component: Component,
+        providerId: "coupled-provider",
+      } as never);
+    });
+    expect(() => collectPluginAppRegistrations(staleDefinition)).toThrow(
+      /unknown field "providerId"/,
+    );
+  });
+});
+
 describe("collectPluginAppRegistrations", () => {
+  it("produces the same complete registration set in the app and test runtimes", async () => {
+    const run = () => {};
+    const mount = () => {};
+    const match = () => [];
+    const definition = definePluginApp((app) => {
+      app.slots.homepageSection({
+        id: "home",
+        title: "Home",
+        component: Component,
+      });
+      app.slots.settingsSection({
+        id: "settings",
+        title: "Settings",
+        description: "Configure it.",
+        component: Component,
+      });
+      app.slots.experimental_appOverlay({
+        id: "overlay",
+        component: Component,
+      });
+      app.slots.navPanel({
+        id: "panel",
+        title: "Panel",
+        icon: "Columns",
+        path: "panel",
+        component: Component,
+        experimental_sidebarAccessory: Component,
+        headerContent: Component,
+      });
+      app.slots.threadPanelAction({
+        id: "thread-panel",
+        title: "Thread panel",
+        icon: "Columns",
+        component: Component,
+        layout: "flush",
+        run,
+      });
+      app.slots.experimental_newThreadPanelAction({
+        id: "new-thread-panel",
+        title: "New thread panel",
+        component: Component,
+        layout: "padded",
+        run,
+      });
+      app.slots.pendingInteraction({
+        id: "interaction",
+        component: Component,
+      });
+      app.slots.sidebarFooterAction({
+        id: "footer",
+        title: "Footer",
+        icon: "Bolt",
+        run,
+      });
+      app.slots.experimental_threadList({
+        id: "threads",
+        title: "Threads",
+        description: "A thread list.",
+        component: Component,
+      });
+      app.slots.experimental_threadHeaderAction({
+        id: "thread-header",
+        title: "Thread header",
+        component: Component,
+      });
+      app.slots.fileOpener({
+        id: "files",
+        title: "Files",
+        extensions: ["md", "mdx"],
+        component: Component,
+      });
+      app.slots.messageDirective({
+        id: "inline-card",
+        component: Component,
+      });
+      app.slots.messageAction({
+        id: "message",
+        title: "Message",
+        icon: "Bolt",
+        run,
+      });
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+        component: Component,
+        defaultSize: { width: 240, height: 120 },
+      });
+      app.composer.customize({
+        id: "composer",
+        scopes: ["thread", "new-thread"],
+        actions: [{ id: "action", component: Component }],
+        banners: [{ id: "banner", component: Component }],
+        plusMenu: [{ id: "menu", label: "Menu", run }],
+        richText: {
+          effects: [
+            {
+              id: "effect",
+              className: "effect",
+              match,
+            },
+          ],
+          onDraftChange: run,
+        },
+      });
+      app.contentScripts.register({ id: "script", mount });
+    });
+
+    expect(await loadPluginApp(definition)).toEqual(
+      collectPluginAppRegistrations(definition),
+    );
+  });
+
   it("collects every slot kind as plain data", () => {
     const run = () => {};
     const mount = () => {};
@@ -172,6 +579,10 @@ describe("collectPluginAppRegistrations", () => {
         title: "Custom settings",
         component: Component,
       });
+      app.slots.experimental_appOverlay({
+        id: "floating-widget",
+        component: Component,
+      });
       app.slots.navPanel({
         id: "board",
         title: "Board",
@@ -184,6 +595,14 @@ describe("collectPluginAppRegistrations", () => {
         title: "Issue",
         icon: "Columns",
         component: Component,
+        run,
+      });
+      app.slots.experimental_newThreadPanelAction({
+        id: "template",
+        title: "Apply template",
+        icon: "Wand",
+        component: Component,
+        layout: "flush",
         run,
       });
       app.slots.sidebarFooterAction({
@@ -208,6 +627,11 @@ describe("collectPluginAppRegistrations", () => {
         icon: "Zap",
         run,
       });
+      app.slots.experimental_floatingWindow({
+        id: "timer",
+        path: "timer",
+        component: Component,
+      });
       app.composer.customize({
         id: "improve-prompt",
         scopes: ["thread", "new-thread"],
@@ -230,6 +654,9 @@ describe("collectPluginAppRegistrations", () => {
         component: Component,
       },
     ]);
+    expect(registrations.appOverlays).toEqual([
+      { id: "floating-widget", component: Component },
+    ]);
     expect(registrations.navPanels).toEqual([
       {
         id: "board",
@@ -245,6 +672,16 @@ describe("collectPluginAppRegistrations", () => {
         title: "Issue",
         icon: "Columns",
         component: Component,
+        run,
+      },
+    ]);
+    expect(registrations.newThreadPanelActions).toEqual([
+      {
+        id: "template",
+        title: "Apply template",
+        icon: "Wand",
+        component: Component,
+        layout: "flush",
         run,
       },
     ]);
@@ -279,6 +716,9 @@ describe("collectPluginAppRegistrations", () => {
     ]);
     expect(registrations.contentScripts).toEqual([
       { id: "editor-enhancement", mount },
+    ]);
+    expect(registrations.floatingWindows).toEqual([
+      { id: "timer", path: "timer", component: Component },
     ]);
   });
 
@@ -575,6 +1015,19 @@ describe("collectPluginAppRegistrations", () => {
       /"run" must be a function/,
     ],
     [
+      "new thread panel action with a non-function run",
+      () =>
+        definePluginApp((app) => {
+          app.slots.experimental_newThreadPanelAction({
+            id: "x",
+            title: "X",
+            component: Component,
+            run: "nope" as never,
+          });
+        }),
+      /"run" must be a function/,
+    ],
+    [
       "missing component",
       () =>
         definePluginApp((app) => {
@@ -600,6 +1053,51 @@ describe("collectPluginAppRegistrations", () => {
           });
         }),
       /"headerContent" must be a React component/,
+    ],
+    [
+      "nav panel with the pre-0.4.16 SDK experimental_fixedTabs key",
+      () =>
+        definePluginApp((app) => {
+          app.slots.navPanel({
+            id: "x",
+            title: "X",
+            icon: "columns",
+            path: "x",
+            component: Component,
+            experimental_fixedTabs: [],
+          } as never);
+        }),
+      'slots.navPanel: "experimental_fixedTabs" was renamed to "fixedTabs" in SDK 0.4.16',
+    ],
+    [
+      "nav panel with an unknown experimental_ key",
+      () =>
+        definePluginApp((app) => {
+          app.slots.navPanel({
+            id: "x",
+            title: "X",
+            icon: "columns",
+            path: "x",
+            component: Component,
+            experimental_badge: Component,
+          } as never);
+        }),
+      'slots.navPanel: unknown field "experimental_badge"',
+    ],
+    [
+      "nav panel with a non-component experimental sidebar accessory",
+      () =>
+        definePluginApp((app) => {
+          app.slots.navPanel({
+            id: "x",
+            title: "X",
+            icon: "columns",
+            path: "x",
+            component: Component,
+            experimental_sidebarAccessory: "nope" as never,
+          });
+        }),
+      /"experimental_sidebarAccessory" must be a React component/,
     ],
     [
       "message directive with uppercase id",
@@ -684,144 +1182,25 @@ describe("collectPluginAppRegistrations", () => {
       headerContent: Accessory,
     });
   });
-});
 
-describe("interpretPluginFrontends", () => {
-  function loadedRecord(
-    pluginId: string,
-    defaultExport: unknown,
-  ): PluginFrontendRecord {
-    return {
-      pluginId,
-      status: "loaded",
-      module: { default: defaultExport },
-    };
-  }
-
-  it("stores a valid app's registrations and leaves the record loaded", () => {
-    const setRegistrations =
-      vi.fn<(pluginId: string, set: PluginRegistrationSet) => void>();
-    const records = new Map<string, PluginFrontendRecord>([
-      [
-        "good",
-        loadedRecord(
-          "good",
-          definePluginApp((app) => {
-            app.composer.customize({
-              id: "a",
-              actions: [{ id: "a", component: Component }],
-            });
-          }),
-        ),
-      ],
-    ]);
-
-    interpretPluginFrontends(records, {
-      setRegistrations,
-      warn: () => {},
+  it("keeps an experimental_sidebarAccessory registration", () => {
+    function SidebarAccessory() {
+      return null;
+    }
+    const definition = definePluginApp((app) => {
+      app.slots.navPanel({
+        id: "board",
+        title: "Board",
+        icon: "columns",
+        path: "board",
+        component: Component,
+        experimental_sidebarAccessory: SidebarAccessory,
+      });
     });
-
-    expect(records.get("good")?.status).toBe("loaded");
-    expect(setRegistrations).toHaveBeenCalledWith(
-      "good",
-      expect.objectContaining({
-        composerCustomizations: [
-          {
-            id: "a",
-            actions: [{ id: "a", component: Component }],
-          },
-        ],
-      }),
-    );
-  });
-
-  it("contains a junk default export to that plugin only", () => {
-    const setRegistrations = vi.fn();
-    const warn = vi.fn();
-    const records = new Map<string, PluginFrontendRecord>([
-      ["junk", loadedRecord("junk", { not: "an app" })],
-      [
-        "good",
-        loadedRecord(
-          "good",
-          definePluginApp((app) => {
-            app.composer.customize({
-              id: "a",
-              actions: [{ id: "a", component: Component }],
-            });
-          }),
-        ),
-      ],
-      ["broken", { pluginId: "broken", status: "failed", error: "boom" }],
-    ]);
-
-    interpretPluginFrontends(records, { setRegistrations, warn });
-
-    expect(records.get("junk")).toEqual({
-      pluginId: "junk",
-      status: "failed",
-      error: expect.stringContaining("definePluginApp"),
+    expect(
+      collectPluginAppRegistrations(definition).navPanels[0],
+    ).toMatchObject({
+      experimental_sidebarAccessory: SidebarAccessory,
     });
-    expect(records.get("good")?.status).toBe("loaded");
-    expect(records.get("broken")?.status).toBe("failed");
-    expect(setRegistrations).toHaveBeenCalledTimes(1);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("[plugin:junk]"));
-  });
-
-  it("contains a throwing setup", () => {
-    const setRegistrations = vi.fn();
-    const records = new Map<string, PluginFrontendRecord>([
-      [
-        "thrower",
-        loadedRecord(
-          "thrower",
-          definePluginApp(() => {
-            throw new Error("setup exploded");
-          }),
-        ),
-      ],
-    ]);
-
-    interpretPluginFrontends(records, {
-      setRegistrations,
-      warn: () => {},
-    });
-
-    expect(records.get("thrower")).toEqual({
-      pluginId: "thrower",
-      status: "failed",
-      error: "setup exploded",
-    });
-    expect(setRegistrations).not.toHaveBeenCalled();
-  });
-
-  it("logs an invalid composer customization without failing the plugin", () => {
-    const setRegistrations = vi.fn();
-    const warn = vi.fn();
-    const records = new Map<string, PluginFrontendRecord>([
-      [
-        "composer-plugin",
-        loadedRecord(
-          "composer-plugin",
-          definePluginApp((app) => {
-            app.composer.customize({ id: "bad id" });
-            app.composer.customize({ id: "good" });
-          }),
-        ),
-      ],
-    ]);
-
-    interpretPluginFrontends(records, { setRegistrations, warn });
-
-    expect(records.get("composer-plugin")?.status).toBe("loaded");
-    expect(setRegistrations).toHaveBeenCalledWith(
-      "composer-plugin",
-      expect.objectContaining({ composerCustomizations: [{ id: "good" }] }),
-    );
-    expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining(
-        "[plugin:composer-plugin] composer customization rejected",
-      ),
-    );
   });
 });

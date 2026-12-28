@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import {
   ENVIRONMENT_CHANGE_KINDS,
   HOST_CHANGE_KINDS,
@@ -6,21 +7,20 @@ import {
   THREAD_CHANGE_KINDS,
   type ThreadChangeKind,
 } from "@bb/domain";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { NotificationHub } from "../../src/ws/hub.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
+import { TRANSPORT_TEST_BRIDGE_LAUNCH } from "../helpers/provider-registry.js";
 
-/**
- * Smuggles an out-of-contract change kind into a typed changes array without a
- * cast: `ThreadChangeKind[]` is assignable to `string[]` (array covariance),
- * so pushing through the widened parameter reproduces a producer bug that the
- * type system cannot catch — exactly what the outgoing schema gate exists for.
- */
 function appendRawChangeKind(changes: string[], kind: string): void {
   changes.push(kind);
 }
 
 describe("NotificationHub", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("subscribes clients and delivers thread notifications", () => {
     const hub = new NotificationHub();
     const socket = createMockHubSocket();
@@ -131,6 +131,119 @@ describe("NotificationHub", () => {
     ]);
   });
 
+  it("gives terminal resize ownership to the latest client and restores it on detach", () => {
+    const hub = new NotificationHub();
+    const first = createMockHubSocket();
+    const second = createMockHubSocket();
+
+    hub.registerTerminalClient("term-1", first);
+    hub.claimTerminalResizeOwnership("term-1", first);
+    hub.registerTerminalClient("term-1", second);
+    hub.claimTerminalResizeOwnership("term-1", second);
+
+    expect(hub.isTerminalResizeOwner("term-1", first)).toBe(false);
+    expect(hub.isTerminalResizeOwner("term-1", second)).toBe(true);
+
+    hub.unregisterTerminalClient("term-1", second);
+    expect(hub.isTerminalResizeOwner("term-1", first)).toBe(true);
+  });
+
+  it("queues terminal output while a browser socket is above high water", () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const socket = {
+      ...createMockHubSocket(),
+      raw: { bufferedAmount: 2 * 1024 * 1024 },
+    };
+    hub.registerTerminalClient("term-1", socket);
+
+    hub.sendTerminalClientMessage("term-1", {
+      type: "output",
+      chunk: { seq: 0, dataBase64: "YQ==" },
+    });
+    hub.sendTerminalClientMessage("term-1", {
+      type: "output",
+      chunk: { seq: 1, dataBase64: "Yg==" },
+    });
+    expect(socket.messages).toEqual([]);
+
+    socket.raw.bufferedAmount = 0;
+    vi.advanceTimersByTime(10);
+    expect(socket.messages.map((message) => JSON.parse(message))).toEqual([
+      {
+        type: "output",
+        chunk: { seq: 0, dataBase64: "YQ==" },
+      },
+      {
+        type: "output",
+        chunk: { seq: 1, dataBase64: "Yg==" },
+      },
+    ]);
+  });
+
+  it("isolates a throwing terminal browser socket from healthy clients", () => {
+    const hub = new NotificationHub();
+    const healthy = createMockHubSocket();
+    const closed: Array<{ code?: number; reason?: string }> = [];
+    const failing = {
+      close(code?: number, reason?: string) {
+        closed.push({ code, reason });
+      },
+      send() {
+        throw new Error("socket send failed");
+      },
+    };
+    hub.registerTerminalClient("term-1", failing);
+    hub.registerTerminalClient("term-1", healthy);
+
+    expect(() =>
+      hub.sendTerminalClientMessage("term-1", {
+        type: "output",
+        chunk: { seq: 0, dataBase64: "YQ==" },
+      }),
+    ).not.toThrow();
+    hub.sendTerminalClientMessage("term-1", {
+      type: "output",
+      chunk: { seq: 1, dataBase64: "Yg==" },
+    });
+
+    expect(closed).toEqual([{ code: 1013, reason: "terminal-send-failed" }]);
+    expect(healthy.messages.map((message) => JSON.parse(message))).toEqual([
+      {
+        type: "output",
+        chunk: { seq: 0, dataBase64: "YQ==" },
+      },
+      {
+        type: "output",
+        chunk: { seq: 1, dataBase64: "Yg==" },
+      },
+    ]);
+  });
+
+  it("closes a terminal browser whose bounded output queue overflows", () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const socket = {
+      ...createMockHubSocket(),
+      raw: { bufferedAmount: 2 * 1024 * 1024 },
+    };
+    hub.registerTerminalClient("term-1", socket);
+    const dataBase64 = Buffer.alloc(64 * 1024).toString("base64");
+
+    for (let seq = 0; seq < 512; seq += 1) {
+      hub.sendTerminalClientMessage("term-1", {
+        type: "output",
+        chunk: { seq, dataBase64 },
+      });
+    }
+
+    expect(socket.closed).toContainEqual({
+      code: 1013,
+      reason: "terminal-backpressure",
+    });
+    expect(socket.messages).toEqual([]);
+  });
+
   it("notifies all clients subscribed to the same thread", () => {
     const hub = new NotificationHub();
     const socket1 = createMockHubSocket();
@@ -179,7 +292,11 @@ describe("NotificationHub", () => {
       message: {
         type: "host-rpc.request",
         requestId: "rpc-1",
-        command: { type: "provider.list_models", providerId: "codex" },
+        command: {
+          type: "provider.list_models",
+          providerId: "codex",
+          bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+        },
       },
     });
 
@@ -187,7 +304,11 @@ describe("NotificationHub", () => {
       {
         type: "host-rpc.request",
         requestId: "rpc-1",
-        command: { type: "provider.list_models", providerId: "codex" },
+        command: {
+          type: "provider.list_models",
+          providerId: "codex",
+          bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+        },
       },
     ]);
     const disposition = hub.recordHostOnlineRpcResponse({
@@ -223,7 +344,11 @@ describe("NotificationHub", () => {
       message: {
         type: "host-rpc.request",
         requestId: "rpc-session-scoped",
-        command: { type: "provider.list_models", providerId: "codex" },
+        command: {
+          type: "provider.list_models",
+          providerId: "codex",
+          bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+        },
       },
     });
     let resolved = false;
@@ -281,7 +406,11 @@ describe("NotificationHub", () => {
       message: {
         type: "host-rpc.request",
         requestId: "rpc-1",
-        command: { type: "provider.list_models", providerId: "codex" },
+        command: {
+          type: "provider.list_models",
+          providerId: "codex",
+          bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+        },
       },
     });
     hub.unregisterDaemon("session-1");
@@ -376,11 +505,6 @@ describe("NotificationHub", () => {
     expect(otherHostSocket.messages).toHaveLength(0);
   });
 
-  // The host-connected broadcast must fire at daemon socket registration —
-  // the moment /hosts starts reading "connected" — not earlier (e.g. at
-  // session open). A client that refetches on an earlier broadcast captures
-  // "disconnected" as fresh and never heals (the desktop cold-start
-  // "Host is offline" bug).
   it("broadcasts host-connected when a daemon registers", () => {
     const hub = new NotificationHub();
     const clientSocket = createMockHubSocket();
@@ -389,21 +513,18 @@ describe("NotificationHub", () => {
     hub.subscribe(clientSocket, { kind: "host-list" });
     hub.registerDaemon("session-1", "host-1", daemonSocket);
 
-    expect(
-      clientSocket.messages.map((message) => JSON.parse(message)),
-    ).toEqual([
-      {
-        type: "changed",
-        entity: "host",
-        id: "host-1",
-        changes: ["host-connected"],
-      },
-    ]);
+    expect(clientSocket.messages.map((message) => JSON.parse(message))).toEqual(
+      [
+        {
+          type: "changed",
+          entity: "host",
+          id: "host-1",
+          changes: ["host-connected"],
+        },
+      ],
+    );
   });
 
-  // One broadcast per entity carrying every declared change kind must clear
-  // the outgoing schema gate intact. The per-kind delivery behavior is the
-  // same code path; what this pins is that no declared kind is rejected.
   it("passes every declared change kind through the outgoing schema gate", () => {
     const hub = new NotificationHub();
     const threadSocket = createMockHubSocket();
@@ -412,7 +533,10 @@ describe("NotificationHub", () => {
     const hostSocket = createMockHubSocket();
     const systemSocket = createMockHubSocket();
 
-    hub.subscribe(threadSocket, { kind: "thread-detail", threadId: "thread-1" });
+    hub.subscribe(threadSocket, {
+      kind: "thread-detail",
+      threadId: "thread-1",
+    });
     hub.subscribe(projectSocket, {
       kind: "project-detail",
       projectId: "project-1",
@@ -450,5 +574,156 @@ describe("NotificationHub", () => {
     expect(JSON.parse(systemSocket.messages[0]).changes).toEqual([
       ...SYSTEM_CHANGE_KINDS,
     ]);
+  });
+});
+
+describe("NotificationHub events-appended thread-list coalescing", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function messagesOf(socket: { messages: string[] }): Array<{
+    changes: string[];
+    id?: string;
+    metadata?: { eventTypes?: string[] };
+  }> {
+    return socket.messages.map((message) => JSON.parse(message));
+  }
+
+  it("delivers every events-appended frame to detail subscribers but coalesces list-only subscribers to one per window", () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const detailSocket = createMockHubSocket();
+    const listSocket = createMockHubSocket();
+    const listAndDetailSocket = createMockHubSocket();
+    hub.subscribe(detailSocket, {
+      kind: "thread-detail",
+      threadId: "thread-1",
+    });
+    hub.subscribe(listSocket, { kind: "thread-list" });
+    hub.subscribe(listAndDetailSocket, { kind: "thread-list" });
+    hub.subscribe(listAndDetailSocket, {
+      kind: "thread-detail",
+      threadId: "thread-1",
+    });
+
+    for (const eventType of [
+      "item/agentMessage/delta",
+      "item/agentMessage/delta",
+      "item/started",
+    ] as const) {
+      hub.notifyThread("thread-1", ["events-appended"], {
+        eventTypes: [eventType],
+      });
+    }
+
+    expect(detailSocket.messages).toHaveLength(3);
+    expect(listAndDetailSocket.messages).toHaveLength(3);
+    expect(listSocket.messages).toHaveLength(1);
+    expect(messagesOf(listSocket)[0]).toMatchObject({
+      id: "thread-1",
+      changes: ["events-appended"],
+      metadata: { eventTypes: ["item/agentMessage/delta"] },
+    });
+
+    vi.advanceTimersByTime(999);
+    expect(listSocket.messages).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(listSocket.messages).toHaveLength(2);
+    expect(messagesOf(listSocket)[1]).toMatchObject({
+      id: "thread-1",
+      changes: ["events-appended"],
+      metadata: { eventTypes: ["item/agentMessage/delta", "item/started"] },
+    });
+    expect(detailSocket.messages).toHaveLength(3);
+    expect(listAndDetailSocket.messages).toHaveLength(3);
+
+    vi.advanceTimersByTime(5_000);
+    expect(listSocket.messages).toHaveLength(2);
+    hub.notifyThread("thread-1", ["events-appended"], {
+      eventTypes: ["item/agentMessage/delta"],
+    });
+    expect(listSocket.messages).toHaveLength(3);
+    vi.advanceTimersByTime(1_000);
+    expect(listSocket.messages).toHaveLength(3);
+  });
+
+  it("bypasses coalescing when metadata carries a list-relevant signal or another change kind", () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const listSocket = createMockHubSocket();
+    hub.subscribe(listSocket, { kind: "thread-list" });
+
+    hub.notifyThread("thread-1", ["events-appended"], {
+      eventTypes: ["item/agentMessage/delta"],
+    });
+    expect(listSocket.messages).toHaveLength(1);
+
+    hub.notifyThread("thread-1", ["events-appended"], {
+      backgroundActivityChanged: true,
+      eventTypes: ["item/agentMessage/delta"],
+    });
+    hub.notifyThread("thread-1", ["events-appended"], {
+      eventTypes: ["turn/completed"],
+    });
+    hub.notifyThread("thread-1", ["events-appended"], {
+      eventTypes: ["client/turn/requested"],
+    });
+    hub.notifyThread("thread-1", ["events-appended"], {
+      hasPendingInteraction: true,
+    });
+    hub.notifyThread("thread-1", ["events-appended", "read-state-changed"], {
+      eventTypes: ["item/agentMessage/delta"],
+      projectId: "project-1",
+    });
+    hub.notifyThread("thread-1", ["status-changed"]);
+    expect(listSocket.messages).toHaveLength(7);
+    expect(messagesOf(listSocket).map((message) => message.changes)).toEqual([
+      ["events-appended"],
+      ["events-appended"],
+      ["events-appended"],
+      ["events-appended"],
+      ["events-appended"],
+      ["events-appended", "read-state-changed"],
+      ["status-changed"],
+    ]);
+  });
+
+  it("coalesces per thread and resolves thread event waiters for every frame", async () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const listSocket = createMockHubSocket();
+    hub.subscribe(listSocket, { kind: "thread-list" });
+
+    hub.notifyThread("thread-1", ["events-appended"]);
+    hub.notifyThread("thread-2", ["events-appended"]);
+    expect(messagesOf(listSocket).map((message) => message.id)).toEqual([
+      "thread-1",
+      "thread-2",
+    ]);
+
+    const waiter = hub.registerThreadEventWaiter("thread-1", 10_000).promise;
+    hub.notifyThread("thread-1", ["events-appended"]);
+    await expect(waiter).resolves.toBe(true);
+    vi.advanceTimersByTime(1_000);
+    expect(listSocket.messages).toHaveLength(3);
+    expect(messagesOf(listSocket)[2]).toEqual({
+      type: "changed",
+      entity: "thread",
+      id: "thread-1",
+      changes: ["events-appended"],
+    });
+  });
+
+  it("still tells changed-message listeners about coalesced frames", () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const seen: string[][] = [];
+    hub.onChangedMessage((message) => {
+      seen.push([...message.changes]);
+    });
+    hub.notifyThread("thread-1", ["events-appended"]);
+    hub.notifyThread("thread-1", ["events-appended"]);
+    expect(seen).toEqual([["events-appended"], ["events-appended"]]);
   });
 });

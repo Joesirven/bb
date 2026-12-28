@@ -1,15 +1,17 @@
 import { execFile } from "node:child_process";
-import fs from "node:fs/promises";
 import path from "node:path";
-import { calculateExponentialBackoffDelay } from "@bb/domain";
+import {
+  calculateExponentialBackoffDelay,
+  createDebouncedCallbackScheduler,
+} from "@bb/domain";
 import {
   RootSubscription,
   type ParcelWatcherEventBatch,
 } from "./root-subscription.js";
-import { createDebouncedCallbackScheduler } from "./watch-callback-scheduler.js";
 import { pathExists } from "./path-exists.js";
 import { toWatchErrorMessage } from "./watch-error.js";
 import {
+  canonicalizePath,
   collectWorkspaceStatusChanges,
   resolveMetadataWatchSpecs,
   type WatchSubscriptionSpec,
@@ -25,12 +27,14 @@ const WORKSPACE_STATUS_WATCH_DEBOUNCE_MS = 75;
 const WORKSPACE_STATUS_WATCH_MAX_WAIT_MS = 500;
 const WORKSPACE_STATUS_WATCH_RETRY_DELAY_MS = 250;
 const WORKSPACE_STATUS_WATCH_MAX_RETRY_DELAY_MS = 30_000;
-// Setup runs `git` (ignore discovery, metadata resolution). When a worktree is
-// deleted out from under us, that git command fails every time, so without a
-// cap we re-spawn git forever. Give up after a bounded number of attempts; the
-// server recreates this watch (resetting the count) when the watch set changes.
 const WORKSPACE_STATUS_WATCH_MAX_SETUP_RETRY_ATTEMPTS = 10;
 const WORKSPACE_ROOT_ALWAYS_IGNORED_PATHS = [".git"];
+const WORKSPACE_ROOT_ALWAYS_IGNORED_GLOBS = [
+  "*/**/.git/**",
+  "**/node_modules/**",
+  "**/.cache/**",
+  "**/__pycache__/**",
+];
 const WORKSPACE_ROOT_IGNORE_STATUS_TIMEOUT_MS = 5_000;
 const WORKSPACE_ROOT_IGNORE_STATUS_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 
@@ -101,10 +105,21 @@ function collectIgnoredDirectoryPaths(statusOutput: string): string[] {
   return Array.from(ignoredDirectoryPaths).sort();
 }
 
+function createGitWorkspaceRootIgnores(): string[] {
+  return [
+    ...WORKSPACE_ROOT_ALWAYS_IGNORED_PATHS,
+    ...WORKSPACE_ROOT_ALWAYS_IGNORED_GLOBS,
+  ];
+}
+
+function createPlainWorkspaceRootIgnores(): string[] {
+  return [...WORKSPACE_ROOT_ALWAYS_IGNORED_GLOBS];
+}
+
 function mergeWorkspaceRootIgnores(gitIgnoredPaths: string[]): string[] {
   const ignoredPaths = new Set<string>();
   for (const ignoredPath of [
-    ...WORKSPACE_ROOT_ALWAYS_IGNORED_PATHS,
+    ...createGitWorkspaceRootIgnores(),
     ...gitIgnoredPaths,
   ]) {
     ignoredPaths.add(ignoredPath);
@@ -139,20 +154,12 @@ async function createWorkspaceRootWatchSpec(
   };
 }
 
-async function resolveWatchRootPath(rootPath: string): Promise<string> {
-  try {
-    return await fs.realpath(rootPath);
-  } catch {
-    return rootPath;
-  }
-}
-
 function isPathInsideDotGit(cwd: string, candidatePath: string): boolean {
   const relativePath = path.relative(cwd, candidatePath);
   return relativePath === ".git" || relativePath.startsWith(`.git${path.sep}`);
 }
 
-export class WorkspaceStatusWatcher {
+class WorkspaceStatusWatcher {
   private readonly changedPaths = new Set<string>();
   private readonly changeKinds = new Set<WorkspaceStatusWatchChangeKind>();
   private disposed = false;
@@ -160,10 +167,6 @@ export class WorkspaceStatusWatcher {
   private metadataRetryAttempt = 0;
   private metadataStartRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private gitWorkspacePromotion: Promise<void> | null = null;
-  private workspaceRootRetryAttempt = 0;
-  private workspaceRootStartRetryTimer: ReturnType<typeof setTimeout> | null =
-    null;
-  private workspaceRootSetupWarned = false;
   private readonly subscriptions = new Map<string, RootSubscription>();
   private readonly changeScheduler;
 
@@ -209,10 +212,6 @@ export class WorkspaceStatusWatcher {
       clearTimeout(this.metadataStartRetryTimer);
       this.metadataStartRetryTimer = null;
     }
-    if (this.workspaceRootStartRetryTimer !== null) {
-      clearTimeout(this.workspaceRootStartRetryTimer);
-      this.workspaceRootStartRetryTimer = null;
-    }
     await Promise.all(
       [...this.subscriptions.values()].map((subscription) =>
         subscription.dispose(),
@@ -222,15 +221,14 @@ export class WorkspaceStatusWatcher {
   }
 
   private async startAsync(): Promise<void> {
-    const rootPath = await resolveWatchRootPath(this.args.cwd);
+    const rootPath = await canonicalizePath(this.args.cwd);
     if (this.disposed) {
       return;
     }
     if (!(await pathExists(path.join(this.args.cwd, ".git")))) {
-      // A plain workspace can become a repository after `git init`. Watch the
-      // root without excluding `.git` until that marker appears.
       this.startWatchSubscription({
         kind: "workspace-root",
+        options: { ignore: createPlainWorkspaceRootIgnores() },
         rootPath,
       });
       return;
@@ -244,42 +242,10 @@ export class WorkspaceStatusWatcher {
     rootPath: string,
     error: unknown,
   ): void {
-    if (this.workspaceRootSetupWarned) {
-      return;
-    }
-    this.workspaceRootSetupWarned = true;
     this.args.onWatchError({
       message: `Workspace root ignore discovery failed: ${toWatchErrorMessage(error)}`,
       rootPath,
     });
-  }
-
-  private scheduleWorkspaceRootWatchRetry(rootPath: string): void {
-    if (this.disposed || this.workspaceRootStartRetryTimer !== null) {
-      return;
-    }
-    if (
-      this.workspaceRootRetryAttempt >=
-      WORKSPACE_STATUS_WATCH_MAX_SETUP_RETRY_ATTEMPTS
-    ) {
-      this.args.onWatchError({
-        message: `Workspace root watch setup failed ${this.workspaceRootRetryAttempt} times (the worktree may have been deleted); giving up until the watch is reconfigured`,
-        rootPath,
-      });
-      return;
-    }
-    this.workspaceRootRetryAttempt += 1;
-    this.workspaceRootStartRetryTimer = setTimeout(
-      () => {
-        this.workspaceRootStartRetryTimer = null;
-        this.startWorkspaceRootWatchSubscription(rootPath);
-      },
-      calculateExponentialBackoffDelay({
-        attempt: this.workspaceRootRetryAttempt,
-        baseDelayMs: this.args.retryDelayMs,
-        maxDelayMs: this.args.maxRetryDelayMs,
-      }),
-    );
   }
 
   private startWorkspaceRootWatchSubscription(rootPath: string): void {
@@ -300,15 +266,17 @@ export class WorkspaceStatusWatcher {
       if (this.disposed) {
         return;
       }
-      this.workspaceRootRetryAttempt = 0;
-      this.workspaceRootSetupWarned = false;
       this.startWatchSubscription(spec);
     } catch (error) {
       if (this.disposed) {
         return;
       }
       this.reportWorkspaceRootSetupError(rootPath, error);
-      this.scheduleWorkspaceRootWatchRetry(rootPath);
+      this.startWatchSubscription({
+        kind: "workspace-root",
+        options: { ignore: createGitWorkspaceRootIgnores() },
+        rootPath,
+      });
     }
   }
 
@@ -324,9 +292,8 @@ export class WorkspaceStatusWatcher {
       onEvents: (events) => {
         this.handleWorkspaceEvents(spec, events);
       },
+      onReady: spec.kind === "workspace-root" ? this.args.onReady : undefined,
       onDroppedEvents: () => {
-        // Dropped events are recoverable for workspace status: conservatively
-        // mark the whole spec changed so consumers re-read current state.
         this.queueConservativeWorkspaceStatusChange(spec);
       },
       onWatchError: (message) => {
@@ -479,6 +446,7 @@ export function createWorkspaceStatusWatcher(
     maxRetryDelayMs: WORKSPACE_STATUS_WATCH_MAX_RETRY_DELAY_MS,
     maxWaitMs: WORKSPACE_STATUS_WATCH_MAX_WAIT_MS,
     onChange: args.onChange,
+    onReady: args.onReady,
     onWatchError: args.onWatchError,
     retryDelayMs: WORKSPACE_STATUS_WATCH_RETRY_DELAY_MS,
   });

@@ -6,15 +6,16 @@ import {
   rmSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type {
+  ApprovalPendingInteractionPayload,
   ClientTurnRequestId,
   PendingInteractionCreate,
   PendingInteractionResolution,
   ReasoningLevel,
+  UserQuestionPendingInteractionPayload,
   ThreadEvent,
   ToolCallRequest,
   ToolCallResponse,
@@ -26,49 +27,47 @@ import {
 } from "@bb/domain";
 import { resolvePreferredTestModel } from "@bb/test-helpers";
 import { createAgentRuntime } from "../runtime.js";
-import { PI_BRIDGE_SESSION_DIR_ENV } from "../pi/bridge/session-paths.js";
 import type {
-  AgentRuntime,
   AgentRuntimeExecutionOptions,
   AgentRuntimeSkillRoot,
 } from "../types.js";
+import { resolveIntegrationBridgeLaunch } from "./integration-provider-bridges.js";
 import {
+  withBridgeLaunch,
+  type LaunchBoundAgentRuntime,
+} from "./runtime-test-harness.js";
+import {
+  formatRuntimeErrorEvent,
   waitForRuntimeConditionUnsafe,
   waitForThreadTurnCompleted as waitForSharedThreadTurnCompleted,
   waitForThreadTurnStarted as waitForSharedThreadTurnStarted,
   type RuntimeWaitPredicate,
 } from "./runtime-wait-helpers.js";
 
-export type ThreadIdentityEvent = Extract<
-  ThreadEvent,
-  { type: "thread/identity" }
->;
+type ThreadIdentityEvent = Extract<ThreadEvent, { type: "thread/identity" }>;
 export type TurnStartedEvent = Extract<ThreadEvent, { type: "turn/started" }>;
-export type InputAcceptedEvent = Extract<
-  ThreadEvent,
-  { type: "turn/input/accepted" }
->;
-export type ErrorThreadEvent = Extract<
+type InputAcceptedEvent = Extract<ThreadEvent, { type: "turn/input/accepted" }>;
+type ErrorThreadEvent = Extract<
   ThreadEvent,
   { type: "provider/error" | "system/error" }
 >;
-export type WaitPredicate = RuntimeWaitPredicate;
+type WaitPredicate = RuntimeWaitPredicate;
 
-export interface RuntimeDiagnosticsArgs {
+interface RuntimeDiagnosticsArgs {
   ctx: TestContext;
   threadId?: string;
 }
 
-export interface RuntimeWaitArgs extends RuntimeDiagnosticsArgs {
+interface RuntimeWaitArgs extends RuntimeDiagnosticsArgs {
   label: string;
   timeoutMs?: number;
 }
 
-export interface RuntimeConditionWaitArgs extends RuntimeWaitArgs {
+interface RuntimeConditionWaitArgs extends RuntimeWaitArgs {
   predicate: WaitPredicate;
 }
 
-export interface TurnCompletedCountWaitArgs extends RuntimeWaitArgs {
+interface TurnCompletedCountWaitArgs extends RuntimeWaitArgs {
   count: number;
 }
 
@@ -76,87 +75,84 @@ export interface ThreadWaitArgs extends RuntimeWaitArgs {
   threadId: string;
 }
 
-export interface ThreadTurnCompletedCountWaitArgs extends ThreadWaitArgs {
+interface ThreadTurnCompletedCountWaitArgs extends ThreadWaitArgs {
   count: number;
 }
 
-export interface ToolCallWaitArgs extends ThreadWaitArgs {
+interface ToolCallWaitArgs extends ThreadWaitArgs {
   toolName: string;
 }
 
-export interface InteractiveRequestWaitArgs extends ThreadWaitArgs {
+interface InteractiveRequestWaitArgs extends ThreadWaitArgs {
   count: number;
 }
 
-export type RuntimeOptionsTemplate = Omit<
-  AgentRuntimeExecutionOptions,
-  "model"
->;
+type RuntimeOptionsTemplate = Omit<AgentRuntimeExecutionOptions, "model">;
 
-export type RuntimeOptionsPreset =
+type RuntimeOptionsPreset =
   | "full"
   | "accept-edits-ask"
   | "accept-edits-deny"
   | "auto-ask"
   | "auto-deny";
 
-export interface ResolveRuntimeOptionsArgs {
+interface ResolveRuntimeOptionsArgs {
   ctx: TestContext;
   providerId: string;
   preset: RuntimeOptionsPreset;
 }
 
-export const fullRuntimeOptionsTemplate = {
+const fullRuntimeOptionsTemplate = {
   serviceTier: "default",
   reasoningLevel: "medium",
-  workflowsEnabled: false,
+  providerOptions: {},
   permissionMode: "full",
   permissionScope: "full",
   approvalReviewer: null,
   permissionEscalation: null,
 } satisfies RuntimeOptionsTemplate;
 
-export const workspaceWriteAskRuntimeOptionsTemplate = {
+const workspaceWriteAskRuntimeOptionsTemplate = {
   serviceTier: "default",
   reasoningLevel: "medium",
-  workflowsEnabled: false,
+  providerOptions: {},
   permissionMode: "accept-edits",
   permissionScope: "workspace",
   approvalReviewer: "user",
   permissionEscalation: "ask",
 } satisfies RuntimeOptionsTemplate;
 
-export const workspaceWriteDenyRuntimeOptionsTemplate = {
+const workspaceWriteDenyRuntimeOptionsTemplate = {
   serviceTier: "default",
   reasoningLevel: "medium",
-  workflowsEnabled: false,
+  providerOptions: {},
   permissionMode: "accept-edits",
   permissionScope: "workspace",
   approvalReviewer: "user",
   permissionEscalation: "deny",
 } satisfies RuntimeOptionsTemplate;
 
-export const readonlyAskRuntimeOptionsTemplate = {
+const readonlyAskRuntimeOptionsTemplate = {
   serviceTier: "default",
   reasoningLevel: "medium",
-  workflowsEnabled: false,
+  providerOptions: {},
   permissionMode: "auto",
   permissionScope: "workspace",
   approvalReviewer: "automatic",
   permissionEscalation: "ask",
 } satisfies RuntimeOptionsTemplate;
 
-export const readonlyDenyRuntimeOptionsTemplate = {
+const readonlyDenyRuntimeOptionsTemplate = {
   serviceTier: "default",
   reasoningLevel: "medium",
-  workflowsEnabled: false,
+  providerOptions: {},
   permissionMode: "auto",
   permissionScope: "workspace",
   approvalReviewer: "automatic",
   permissionEscalation: "deny",
 } satisfies RuntimeOptionsTemplate;
 
-export const runtimeOptionsTemplates = {
+const runtimeOptionsTemplates = {
   full: fullRuntimeOptionsTemplate,
   "auto-ask": readonlyAskRuntimeOptionsTemplate,
   "auto-deny": readonlyDenyRuntimeOptionsTemplate,
@@ -166,17 +162,24 @@ export const runtimeOptionsTemplates = {
 
 const INTEGRATION_REASONING_LEVEL = "low" satisfies ReasoningLevel;
 const PI_CODING_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
+const PI_BRIDGE_SESSION_DIR_ENV = "BB_PI_BRIDGE_SESSION_DIR";
+
+function piAgentDir(): string {
+  return (
+    process.env[PI_CODING_AGENT_DIR_ENV] ?? join(homedir(), ".pi", "agent")
+  );
+}
 const resolvedIntegrationModelPromises = new Map<string, Promise<string>>();
 
 export function turnCompletedCount(events: ThreadEvent[]): number {
   return events.filter((e) => e.type === "turn/completed").length;
 }
 
-export function turnStartedCount(events: ThreadEvent[]): number {
+function turnStartedCount(events: ThreadEvent[]): number {
   return events.filter((e) => e.type === "turn/started").length;
 }
 
-export function collectTurnIds(events: ThreadEvent[]): Set<string> {
+function collectTurnIds(events: ThreadEvent[]): Set<string> {
   const turnIds = new Set<string>();
   for (const event of events) {
     const turnId = getThreadEventScopeTurnId(event.scope);
@@ -187,19 +190,19 @@ export function collectTurnIds(events: ThreadEvent[]): Set<string> {
   return turnIds;
 }
 
-export interface RuntimeRestartTurnIdAssertionArgs {
+interface RuntimeRestartTurnIdAssertionArgs {
   firstEvents: ThreadEvent[];
   providerId: string;
   secondEvents: ThreadEvent[];
 }
 
-export interface ResolveProviderThreadIdArgs {
+interface ResolveProviderThreadIdArgs {
   events: ThreadEvent[];
   fallbackProviderThreadId: string | undefined;
   threadId: string;
 }
 
-export function providerUsesRuntimeTurnIds(providerId: string): boolean {
+function providerUsesRuntimeTurnIds(providerId: string): boolean {
   return providerId === "claude-code" || providerId === "pi";
 }
 
@@ -289,7 +292,7 @@ export function getAgentTextAfterIndex(
   return getThreadText(events.slice(startIndex), threadId);
 }
 
-export function isThreadIdentityEvent(
+function isThreadIdentityEvent(
   event: ThreadEvent,
   threadId: string,
 ): event is ThreadIdentityEvent {
@@ -361,7 +364,7 @@ export function getThreadText(events: ThreadEvent[], threadId: string): string {
   return getAgentText(threadEvents) || getStreamedText(threadEvents);
 }
 
-export function describeEventsForFailure(events: ThreadEvent[]): string {
+function describeEventsForFailure(events: ThreadEvent[]): string {
   return events
     .map((event) => {
       const threadId = "threadId" in event ? event.threadId : "no-thread";
@@ -389,7 +392,7 @@ export function describeEventsForFailure(events: ThreadEvent[]): string {
     .join("\n");
 }
 
-export function previewText(value: string): string {
+function previewText(value: string): string {
   const normalized = value.replace(/\s+/g, " ").trim();
   if (normalized.length <= 240) {
     return normalized;
@@ -397,13 +400,11 @@ export function previewText(value: string): string {
   return `${normalized.slice(0, 240)}...`;
 }
 
-export function isErrorEvent(event: ThreadEvent): event is ErrorThreadEvent {
+function isErrorEvent(event: ThreadEvent): event is ErrorThreadEvent {
   return event.type === "provider/error" || event.type === "system/error";
 }
 
-export function findLatestErrorEvent(
-  events: ThreadEvent[],
-): ErrorThreadEvent | null {
+function findLatestErrorEvent(events: ThreadEvent[]): ErrorThreadEvent | null {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index];
     if (event && isErrorEvent(event)) {
@@ -413,17 +414,13 @@ export function findLatestErrorEvent(
   return null;
 }
 
-export function formatErrorEvent(event: ErrorThreadEvent): string {
-  const detail = event.detail ? ` detail=${event.detail}` : "";
-  return `${event.type}: ${event.message}${detail}`;
-}
-
-export function formatInteractiveRequest(
-  request: PendingInteractionCreate,
-): string {
+function formatInteractiveRequest(request: PendingInteractionCreate): string {
   if (isUserQuestionPendingInteractionPayload(request.payload)) {
     const firstQuestion = request.payload.questions[0];
     return `user_question:${previewText(firstQuestion?.prompt ?? "empty")}`;
+  }
+  if (!isApprovalPendingInteractionPayload(request.payload)) {
+    return `${request.payload.kind}:${previewText(request.payload.title)}`;
   }
 
   const { subject } = request.payload;
@@ -434,6 +431,10 @@ export function formatInteractiveRequest(
       return `file_change:${subject.itemId}`;
     case "permission_grant":
       return `permission_grant:${subject.toolName ?? "unknown"}`;
+    case "plan":
+      return `plan:${previewText(subject.plan)}`;
+    case "tool_use":
+      return `tool_use:${subject.tool}`;
   }
 }
 
@@ -462,7 +463,7 @@ export function describeRuntimeDiagnostics(
 
   return [
     `Diagnostics: threadId=${args.threadId ?? "all"} events=${events.length} turnStarted=${turnStartedCount(events)} turnCompleted=${turnCompletedCount(events)}`,
-    `latestError=${latestError ? formatErrorEvent(latestError) : "none"}`,
+    `latestError=${latestError ? formatRuntimeErrorEvent(latestError) : "none"}`,
     `toolCalls=[${toolCalls || "none"}]`,
     `interactiveRequests=[${interactiveRequests || "none"}]`,
     `agentText=${JSON.stringify(agentText)}`,
@@ -471,9 +472,7 @@ export function describeRuntimeDiagnostics(
   ].join("\n");
 }
 
-export function failOnRuntimeError(
-  args: RuntimeDiagnosticsArgs,
-): string | null {
+function failOnRuntimeError(args: RuntimeDiagnosticsArgs): string | null {
   const events = args.threadId
     ? getEventsForThread(args.ctx.events, args.threadId)
     : args.ctx.events;
@@ -481,7 +480,7 @@ export function failOnRuntimeError(
   if (!latestError) {
     return null;
   }
-  return `${formatErrorEvent(latestError)}\n${describeRuntimeDiagnostics(args)}`;
+  return `${formatRuntimeErrorEvent(latestError)}\n${describeRuntimeDiagnostics(args)}`;
 }
 
 export function waitForRuntimeCondition(
@@ -534,8 +533,10 @@ export function waitForThreadTurnCompletedCount(
   });
 }
 
-export function waitForThreadTurnStarted(args: ThreadWaitArgs): Promise<void> {
-  return waitForSharedThreadTurnStarted({
+export async function waitForThreadTurnStarted(
+  args: ThreadWaitArgs,
+): Promise<void> {
+  await waitForSharedThreadTurnStarted({
     describeFailure: () => describeRuntimeDiagnostics(args),
     events: args.ctx.events,
     failFast: () => failOnRuntimeError(args),
@@ -546,7 +547,7 @@ export function waitForThreadTurnStarted(args: ThreadWaitArgs): Promise<void> {
   });
 }
 
-export function hasToolCallForThread(
+function hasToolCallForThread(
   ctx: TestContext,
   threadId: string,
   toolName: string,
@@ -556,7 +557,7 @@ export function hasToolCallForThread(
   );
 }
 
-export function interactiveRequestCountForThread(
+function interactiveRequestCountForThread(
   ctx: TestContext,
   threadId: string,
 ): number {
@@ -641,16 +642,7 @@ export function getCompletedCommands(events: ThreadEvent[]): string[] {
   return commands;
 }
 
-export function hasDeniedCommandExecution(events: ThreadEvent[]): boolean {
-  return events.some(
-    (event) =>
-      event.type === "item/completed" &&
-      event.item.type === "commandExecution" &&
-      event.item.approvalStatus === "denied",
-  );
-}
-
-export async function resolveDefaultModel(
+async function resolveDefaultModel(
   providerId: string,
   ctx: TestContext,
 ): Promise<string> {
@@ -716,70 +708,69 @@ export function createTempFileName(prefix: string): string {
   return `${prefix}-${randomUUID().replaceAll("-", "")}.txt`;
 }
 
-export function expectSemanticApprovalRequest(
-  request: PendingInteractionCreate,
+function expectSemanticApprovalRequest(
+  payload: ApprovalPendingInteractionPayload,
 ): void {
-  if (!isApprovalPendingInteractionPayload(request.payload)) {
-    throw new Error(
-      `Expected approval interactive request, got ${formatInteractiveRequest(
-        request,
-      )}`,
-    );
-  }
-
-  expect(["command", "file_change", "permission_grant"]).toContain(
-    request.payload.subject.kind,
+  expect(["command", "file_change", "permission_grant", "plan"]).toContain(
+    payload.subject.kind,
   );
-  switch (request.payload.subject.kind) {
+  switch (payload.subject.kind) {
     case "command":
-      expect(Array.isArray(request.payload.subject.actions)).toBe(true);
-      expect(request.payload.subject.sessionGrant).not.toBeUndefined();
+      expect(Array.isArray(payload.subject.actions)).toBe(true);
+      expect(payload.subject.sessionGrant).not.toBeUndefined();
       break;
     case "file_change":
-      expect(request.payload.subject.writeScope).not.toBeUndefined();
-      expect(request.payload.subject.sessionGrant).not.toBeUndefined();
+      expect(payload.subject.writeScope).not.toBeUndefined();
+      expect(payload.subject.sessionGrant).not.toBeUndefined();
       break;
     case "permission_grant":
-      expect(request.payload.subject.permissions).toBeDefined();
+      expect(payload.subject.permissions).toBeDefined();
+      break;
+    case "plan":
+      expect(payload.subject.plan.length).toBeGreaterThan(0);
+      break;
+    case "tool_use":
+      expect(payload.subject.tool.length).toBeGreaterThan(0);
+      expect(payload.subject.presentation.label.pending.length).toBeGreaterThan(
+        0,
+      );
       break;
   }
-  expect(request.payload.availableDecisions.length).toBeGreaterThan(0);
-  for (const decision of request.payload.availableDecisions) {
+  expect(payload.availableDecisions.length).toBeGreaterThan(0);
+  for (const decision of payload.availableDecisions) {
     expect(["allow_once", "allow_for_session", "deny"]).toContain(decision);
   }
 }
 
-export function expectSemanticUserQuestionRequest(
-  request: PendingInteractionCreate,
+function expectSemanticUserQuestionRequest(
+  payload: UserQuestionPendingInteractionPayload,
 ): void {
-  if (!isUserQuestionPendingInteractionPayload(request.payload)) {
-    throw new Error(
-      `Expected user-question interactive request, got ${formatInteractiveRequest(
-        request,
-      )}`,
-    );
-  }
-
-  expect(request.payload.questions.length).toBeGreaterThan(0);
-  for (const question of request.payload.questions) {
+  expect(payload.questions.length).toBeGreaterThan(0);
+  for (const question of payload.questions) {
     expect(question.id.length).toBeGreaterThan(0);
     expect(question.prompt.length).toBeGreaterThan(0);
   }
 }
 
-export function expectSemanticInteractiveRequest(
+function expectSemanticInteractiveRequest(
   request: PendingInteractionCreate,
 ): void {
-  if (isApprovalPendingInteractionPayload(request.payload)) {
-    expectSemanticApprovalRequest(request);
-    return;
+  const { payload } = request;
+  switch (payload.kind) {
+    case "approval":
+      expectSemanticApprovalRequest(payload);
+      return;
+    case "user_question":
+      expectSemanticUserQuestionRequest(payload);
+      return;
+    default:
+      expect(payload.title.length).toBeGreaterThan(0);
+      return;
   }
-
-  expectSemanticUserQuestionRequest(request);
 }
 
-export interface TestContext {
-  runtime: AgentRuntime;
+interface TestContext {
+  runtime: LaunchBoundAgentRuntime;
   events: ThreadEvent[];
   toolCalls: ToolCallRequest[];
   interactiveRequests: PendingInteractionCreate[];
@@ -787,15 +778,13 @@ export interface TestContext {
   ownsTmpDir: boolean;
 }
 
-export type TestToolCallHandler = (
-  req: ToolCallRequest,
-) => Promise<ToolCallResponse>;
+type TestToolCallHandler = (req: ToolCallRequest) => Promise<ToolCallResponse>;
 
-export type TestInteractiveRequestHandler = (
+type TestInteractiveRequestHandler = (
   req: PendingInteractionCreate,
 ) => Promise<PendingInteractionResolution>;
 
-export interface CreateTestRuntimeOptions {
+interface CreateTestRuntimeOptions {
   onInteractiveRequest?: TestInteractiveRequestHandler;
   onToolCall?: TestToolCallHandler;
   skillRoots?: readonly AgentRuntimeSkillRoot[];
@@ -830,9 +819,7 @@ function preparePiAgentDir(args: PreparePiAgentDirArgs): string {
   const targetAgentDir = join(args.tmpDir, ".bb-pi-agent");
   mkdirSync(targetAgentDir, { recursive: true });
 
-  const sourceAgentDir = getAgentDir();
-  // Keep credentials/custom model metadata available while isolating mutable
-  // Pi prompts, extensions, settings, and session files per concurrent test.
+  const sourceAgentDir = piAgentDir();
   for (const fileName of ["auth.json", "models.json"]) {
     copyPiAgentFileIfPresent({
       fileName,
@@ -900,7 +887,10 @@ export function createTestRuntime(
   });
 
   return {
-    runtime,
+    runtime: withBridgeLaunch(
+      runtime,
+      resolveIntegrationBridgeLaunch(providerId),
+    ),
     events,
     toolCalls,
     interactiveRequests,
@@ -918,31 +908,42 @@ export function cleanup(ctx: TestContext): void {
 export async function createApprovalResolution(
   request: PendingInteractionCreate,
 ): Promise<PendingInteractionResolution> {
-  if (!isApprovalPendingInteractionPayload(request.payload)) {
-    throw new Error(
-      `Expected approval interactive request, got ${formatInteractiveRequest(
-        request,
-      )}`,
-    );
+  const { payload } = request;
+  switch (payload.kind) {
+    case "approval":
+      return {
+        decision: payload.availableDecisions.includes("allow_for_session")
+          ? "allow_for_session"
+          : "allow_once",
+        grantedPermissions:
+          payload.subject.kind === "permission_grant"
+            ? payload.subject.permissions
+            : payload.subject.kind === "command" ||
+                payload.subject.kind === "file_change"
+              ? payload.subject.sessionGrant
+              : null,
+      };
+    case "user_question":
+      return {
+        kind: "user_answer",
+        answers: Object.fromEntries(
+          payload.questions.map((question) => {
+            const first = question.options?.[0];
+            return [
+              question.id,
+              first === undefined
+                ? { selected: [], freeText: "ok" }
+                : { selected: [first.value] },
+            ];
+          }),
+        ),
+      };
+    default:
+      return { kind: "request_answer", value: { answered: true } };
   }
-
-  return {
-    decision: request.payload.availableDecisions.includes("allow_for_session")
-      ? "allow_for_session"
-      : "allow_once",
-    grantedPermissions:
-      request.payload.subject.kind === "permission_grant"
-        ? request.payload.subject.permissions
-        : request.payload.subject.kind === "command" ||
-            request.payload.subject.kind === "file_change"
-          ? request.payload.subject.sessionGrant
-          : null,
-  };
 }
 
-export function isWriteApprovalRequest(
-  request: PendingInteractionCreate,
-): boolean {
+function isWriteApprovalRequest(request: PendingInteractionCreate): boolean {
   return (
     isApprovalPendingInteractionPayload(request.payload) &&
     (request.payload.subject.kind === "command" ||

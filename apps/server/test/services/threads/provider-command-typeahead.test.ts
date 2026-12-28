@@ -16,9 +16,16 @@ function skill(
 }
 
 describe("buildCommandListResponse", () => {
-  it("keeps the built-in compact row when project commands collide", () => {
+  it("keeps canonical built-ins when project commands collide", () => {
     const response = buildCommandListResponse({
       commands: [
+        {
+          name: "clear",
+          source: "command",
+          origin: "project",
+          description: "Project clear command",
+          argumentHint: null,
+        },
         {
           name: "compact",
           source: "command",
@@ -27,10 +34,18 @@ describe("buildCommandListResponse", () => {
           argumentHint: "<target>",
         },
       ],
+      includeBuiltinCompact: true,
       skillCatalog: [],
     });
 
     expect(response.commands).toEqual([
+      {
+        name: "clear",
+        source: "command",
+        origin: "builtin",
+        description: "Start fresh context in this thread",
+        argumentHint: null,
+      },
       {
         name: "compact",
         source: "command",
@@ -44,6 +59,7 @@ describe("buildCommandListResponse", () => {
   it("includes plugin provenance on canonical skill rows", () => {
     const response = buildCommandListResponse({
       commands: [],
+      includeBuiltinCompact: true,
       skillCatalog: [
         {
           provenance: { kind: "plugin", pluginId: "ottonomous" },
@@ -75,6 +91,7 @@ describe("buildCommandListResponse", () => {
         skill("bb-cli", { description: "Data-dir override" }),
         skill("bb-cli", { description: "Built-in default" }),
       ],
+      includeBuiltinCompact: true,
       skillCatalog: [],
     });
 
@@ -86,6 +103,24 @@ describe("buildCommandListResponse", () => {
         source: "skill",
         origin: "user",
         description: "Data-dir override",
+        argumentHint: null,
+      },
+    ]);
+  });
+
+  it("omits the built-in compact row for unsupported providers", () => {
+    const response = buildCommandListResponse({
+      commands: [],
+      includeBuiltinCompact: false,
+      skillCatalog: [],
+    });
+
+    expect(response.commands).toEqual([
+      {
+        name: "clear",
+        source: "command",
+        origin: "builtin",
+        description: "Start fresh context in this thread",
         argumentHint: null,
       },
     ]);

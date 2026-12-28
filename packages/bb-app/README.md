@@ -10,9 +10,8 @@
 
 [![npm version](https://img.shields.io/npm/v/bb-app.svg)](https://www.npmjs.com/package/bb-app)
 
-bb is an agentic IDE that can control itself. You can seamlessly
-orchestrate all of your favorite coding agents together and have them
-programmatically use bb too.
+bb is an agentic IDE that builds itself. It can control, customize, and automate
+itself, laying the groundwork for your own software factory.
 
 This package provides the `npx bb-app` launcher, bundled `bb` CLI entry, and
 Node SDK export. Every surface — the web app, CLI, and HTTP API — is a
@@ -70,11 +69,44 @@ npx bb-app@nightly
 Nightly versions are built from `main` and may be unstable. The `nightly`
 dist-tag moves independently of the stable `latest` tag.
 
+npm 12 and later block dependency install scripts by default. bb needs those
+scripts to build its native add-ons (`better-sqlite3`, `node-pty`,
+`@parcel/watcher`). Without them bb stops at startup with
+`Could not locate the bindings file`. If your npm version is 12 or later, allow
+the scripts for the install:
+
+```bash
+npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher bb-app@latest
+```
+
+Or set the policy once for all global installs:
+
+```bash
+npm config set allow-scripts=better-sqlite3,node-pty,@parcel/watcher --location=user
+```
+
 `npx bb-app@latest` downloads the published `bb-app` package, starts the server and
 local host daemon, and serves the web app. It stores bb-managed state under
 `~/.bb/` by default. If either managed child process exits unexpectedly, the
 launcher restarts that child without stopping the other one. Press `Ctrl+C` in
 the terminal to stop both processes and exit with status `0`.
+
+Server and host-daemon output goes directly to `logs/server-stdio.log` and
+`logs/host-daemon-stdio.log` under the data directory, including startup errors
+and console output. These files append across restarts; they are separate from
+the rotating application logs. The launcher prints status and log locations
+without forwarding service output to the terminal, so a stalled terminal cannot
+block service logging. To follow output with the default data directory:
+
+```bash
+tail -F ~/.bb/logs/server-stdio.log ~/.bb/logs/host-daemon-stdio.log
+```
+
+Launcher status output is plain when stdout is redirected, including in CI.
+Set `FORCE_COLOR=1` to request color or `NO_COLOR=1` to disable it; `NO_COLOR`
+takes precedence. In-place progress updates require a stdout TTY.
+
+The same output capture applies to `bb-server` and `bb-host-daemon`.
 
 To stop a bb that runs in another terminal or in the background:
 
@@ -85,6 +117,17 @@ npx bb-app stop
 `stop` reads `bb-app-runtime.json` from the data directory, confirms that the
 recorded process really is that launcher, then stops it. Pass `--data-dir` when
 the bb you want to stop does not use the default `~/.bb/`.
+
+After the server moves to another machine, the old data directory keeps
+`server-moved.json`. `bb-app` there starts no server: it runs this computer's
+host daemon against the new server address in `config.json`, restarting it when
+it exits, and answers the old server port. API requests get `410 server_moved`
+with the new address; browser pages redirect to it for a direct address or link
+to it for bb connect. While a move back to this computer is in progress
+(`server-import.json`), it frees that port for the incoming server. When
+`server-moved.json` goes away, after that move completes or `bb server unlock`,
+it starts the server and co-located daemon again. `bb-server` exits with status
+`3` instead of starting, except for the incoming server of a move back.
 
 From the app, add or open a project, start a thread, and choose the provider
 you want that thread to use.
@@ -121,27 +164,52 @@ console.log(await bb.threads.output({ threadId: String(thread.id) }));
 
 `new BBSdk()` uses the same `BB_SERVER_URL` and bb config resolution as the
 CLI. Pass `new BBSdk({ baseUrl: "http://host:38886" })` for remote or test
-targets. Scripts launched by bb already receive `BB_SERVER_URL` and
+targets (see the remote-access note below). Scripts launched by bb already receive `BB_SERVER_URL` and
 `BB_THREAD_ID` in their environment.
 
 ## Provider Credentials
 
 bb uses whichever providers you have configured. Common providers:
 
-| Provider       | Setup                                                                                                                                                                                  |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `codex`        | Install the [Codex CLI](https://developers.openai.com/codex/cli). Then run `codex login` or configure credentials per the Codex docs.                                                  |
-| `claude-code`  | Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and authenticate per its docs.                                                                                   |
-| `cursor`       | Install [Cursor's agent CLI](https://cursor.com/cli) (`agent`) and authenticate per Cursor's docs.                                                                                     |
-| `pi`           | See the [Pi coding agent docs](https://github.com/earendil-works/pi/tree/main/packages/coding-agent). Run `pi` and then `/login` for interactive setup.                                |
-| `opencode`     | Install [opencode](https://opencode.ai/) and authenticate per its docs.                                                                                                                |
-| `grok`         | Install [Grok Build](https://docs.x.ai/build/overview) and authenticate with `grok login` or `XAI_API_KEY`.                                                                            |
-| `hermes-agent` | Install [Hermes Agent](https://hermes-agent.nousresearch.com/docs/getting-started/installation), configure credentials with `hermes model`, then verify ACP with `hermes acp --check`. |
+| Provider       | Setup                                                                                                                                                                                     |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `codex`        | Install the [Codex CLI](https://developers.openai.com/codex/cli). Then run `codex login` or configure credentials per the Codex docs.                                                     |
+| `claude-code`  | Install [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and authenticate per its docs.                                                                                      |
+| `cursor`       | Install [Cursor's agent CLI](https://cursor.com/cli) (`cursor-agent`) and authenticate per Cursor's docs.                                                                                 |
+| `pi`           | Install [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) with `npm install -g @earendil-works/pi-coding-agent` (0.84.0 or newer) and authenticate per its docs; BB can run the install from Settings.          |
+| `opencode`     | Install [opencode](https://opencode.ai/) and authenticate per its docs.                                                                                                                   |
+| `grok`         | Install [Grok Build](https://docs.x.ai/build/overview) and authenticate with `grok login` or `XAI_API_KEY`.                                                                               |
+| `hermes-agent` | Install [Hermes Agent](https://hermes-agent.nousresearch.com/docs/getting-started/installation), configure credentials with `hermes model`, then verify ACP with `hermes acp --check`.    |
 
-Custom ACP agents can be configured through `customAcpAgents` in
-`~/.bb/config.json`; see the configuration docs for optional `modelCli` and
-`reasoningCli` or `nativeReasoning` reasoning settings. A `logo`
-field accepts an SVG, PNG, or WebP path for the provider picker icon.
+BB indexes the documented native skill roots for Codex, Claude Code, Pi,
+Cursor, OpenCode, omp, Grok Build, and Hermes Agent. It includes user roots,
+project roots, and compatibility roots such as `.agents/skills`. These skills
+appear in the selected provider's `/` command menu. The Skills page and
+`bb skill list` show native skills for Claude Code, Codex, and Cursor. BB also
+reads configured Pi, omp, Grok, and Hermes skill directories, plus enabled
+provider plugin skills.
+
+BB reads Pi's global `~/.pi/agent` files and each workspace's `.pi` files.
+This includes settings, credentials, models, packages, extensions, skills,
+prompts, themes, and context files. Pi extensions can add models and tools.
+BB loads project resources only after Pi's saved or global trust policy approves
+the workspace. An unresolved `ask` decision stays untrusted because BB has no Pi
+trust prompt.
+You can still use the Pi CLI and `/login` to create this configuration.
+
+Custom ACP agents are configured through the ACP providers plugin's
+`customAgents` setting: `bb plugin config provider-acp set customAgents
+'[...]'`. See the configuration docs for the optional `modelCli` and
+`reasoningCli` or `nativeReasoning` reasoning settings. The optional
+`nativeSkillRoots` field adds provider-native skills to the composer. Its
+`user` paths resolve from the target host home directory. Its `project` paths
+resolve from the selected workspace. The `customAcpAgents` array in
+`~/.bb/config.json` is the deprecated form of the same list; bb reads it, warns
+about each entry, and stops reading it in 0.41.
+Top-level `sharedSkillRoots` uses the same `user` and `project` path format.
+BB lists these sources as read-only skills. BB injects them into Codex, Claude,
+Pi, and ACP threads. This permits one physical skill collection for BB and a
+standalone provider CLI.
 
 ## Configuration
 
@@ -149,19 +217,25 @@ Use `bb-app config` for persistent non-secret package settings under
 `~/.bb/config.json`:
 
 ```bash
-npx bb-app config set BB_APP_URL http://<machine>.<tailnet>.ts.net:38886
+npx bb-app config set BB_APP_URL https://<machine>.<tailnet>.ts.net
 npx bb-app config set BB_INFERENCE codex/gpt-5.6-luna
+npx bb-app config set BB_INFERENCE_FALLBACK codex/gpt-5.4-mini
 npx bb-app config set BB_TRANSCRIPTION codex/gpt-transcribe
 npx bb-app config list
 npx bb-app config refresh
 ```
+
+For remote access, use bb connect or publish the default loopback listener with
+Tailscale Serve. Direct tailnet or LAN access to port `38886` requires the
+explicit, security-sensitive `--server-bind-host 0.0.0.0` compatibility option;
+see the multiple-devices guide.
 
 Use `bb-app client ssh-target` to configure local editor opens for remote
 bb servers under `~/.bb/client.json`. The target is the value that works after
 `ssh`, such as `devbox` or `user@devbox`:
 
 ```bash
-npx bb-app client ssh-target set https://bb.example.test devbox
+npx bb-app client ssh-target set https://bb.example.test devbox --host-id host_abc
 npx bb-app client ssh-target list
 ```
 
@@ -186,4 +260,4 @@ behavior, see the
 - [Platform support](https://github.com/get-bb/bb/blob/main/docs/platform-support.md)
 - [Configuration](https://github.com/get-bb/bb/blob/main/docs/configuration.md)
 - [Using bb on multiple devices](https://github.com/get-bb/bb/blob/main/docs/multiple-devices.md)
-- [Worktrees and setup scripts](https://github.com/get-bb/bb/blob/main/docs/worktrees.md)
+- [Worktree setup and teardown scripts](https://github.com/get-bb/bb/blob/main/docs/worktrees.md)

@@ -1,14 +1,19 @@
 import { describe, expect, it } from "vitest";
+import {
+  BROWSE_ARCHETYPES,
+  briefPrompt,
+} from "@/components/plugin/browse-hero/browse-hero-archetypes";
 import { getCreateExamples } from "./create-via-prompt-examples";
 
 describe("getCreateExamples", () => {
-  it.each(["plugin", "automation"] as const)(
-    "keeps four %s templates for the overview shelf",
-    (kind) => {
-      const { examples } = getCreateExamples(kind);
+  it("serves the Browse archetypes as the plugin templates, one source", () => {
+    const { examples } = getCreateExamples("plugin");
 
-      expect(examples).toHaveLength(4);
-      expect(examples.every((example) => example.prompt.length > 0)).toBe(true);
-    },
-  );
+    expect(examples.map((example) => example.label)).toEqual(
+      BROWSE_ARCHETYPES.map((archetype) => archetype.title),
+    );
+    for (const [index, example] of examples.entries()) {
+      expect(example.prompt).toBe(briefPrompt(BROWSE_ARCHETYPES[index]!));
+    }
+  });
 });

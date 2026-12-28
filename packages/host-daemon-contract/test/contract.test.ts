@@ -1,15 +1,20 @@
 import { collectOptionalFieldPaths } from "@bb/test-helpers";
-import { threadScope, type JsonObject } from "@bb/domain";
-import { describe, expect, it } from "vitest";
-import * as contract from "../src/index.js";
 import {
-  HOST_DAEMON_PROTOCOL_VERSION,
-  HOST_DAEMON_ONLINE_RPC_COMMAND_TYPES,
-  HOST_DAEMON_SETTLED_COMMAND_TYPES,
   TERMINAL_COLS_MAX,
   TERMINAL_DATA_MAX_BASE64_LENGTH,
   TERMINAL_DATA_MAX_BYTES,
   TERMINAL_ROWS_MAX,
+  threadScope,
+  turnScope,
+  type JsonObject,
+} from "@bb/domain";
+import { describe, expect, it } from "vitest";
+import * as contract from "../src/index.js";
+import {
+  HOST_ARTIFACT_MAX_BYTES,
+  HOST_DAEMON_PROTOCOL_VERSION,
+  HOST_DAEMON_ONLINE_RPC_COMMAND_TYPES,
+  HOST_DAEMON_SETTLED_COMMAND_TYPES,
   createHostDaemonClient,
   hostDaemonEnrollRequestSchema,
   hostDaemonEnrollResponseSchema,
@@ -32,13 +37,12 @@ import {
   hostDaemonSessionOpenRequestSchema,
   hostDaemonSessionOpenResponseSchema,
   hostDaemonTerminalOutputChunkSchema,
-  normalizeHostDaemonAcpLaunchSpec,
-  type HostDaemonAcpLaunchSpec,
+  threadStopCommandSchema,
   type HostDaemonSettledCommandType,
 } from "../src/index.js";
 
 const CLIENT_REQUEST_ID = "creq_23456789ab";
-const ACP_LAUNCH_SPEC: HostDaemonAcpLaunchSpec = {
+const ACP_LAUNCH_SPEC = {
   displayName: "Local ACP",
   command: "local-acp",
   args: ["serve"],
@@ -63,6 +67,10 @@ const ACP_LAUNCH_SPEC: HostDaemonAcpLaunchSpec = {
     configId: "reasoning_effort",
     supportedLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     defaultLevel: "medium",
+  },
+  nativeSkillRoots: {
+    user: [".agents/skills"],
+    project: [".agents/skills"],
   },
   permissionCli: {
     full: ["--always-approve"],
@@ -106,6 +114,7 @@ const WORKSPACE_STATUS_AVAILABLE_RESULT: JsonObject = {
     workingTree: {
       insertions: 3,
       deletions: 1,
+      lineStatsComplete: true,
       files: [
         {
           path: "src/index.ts",
@@ -129,6 +138,7 @@ const WORKSPACE_STATUS_AVAILABLE_RESULT: JsonObject = {
     mergeBase: {
       insertions: 5,
       deletions: 0,
+      lineStatsComplete: true,
       files: [
         {
           path: "README.md",
@@ -167,6 +177,65 @@ const WORKSPACE_DIFF_AVAILABLE_RESULT: JsonObject = {
 };
 
 const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
+  "environment.hook.run": {},
+  "environment.hook.cancel": { status: "terminated" },
+  "desktop.browser.list_instances": { instances: [] },
+  "desktop.browser.list_tabs": { tabs: [] },
+  "desktop.browser.create_tab": {
+    tab: {
+      tabId: "tab",
+      threadId: "thread",
+      title: "",
+      url: "about:blank",
+      profile: { kind: "personal" },
+      presentation: "hidden",
+      control: null,
+    },
+  },
+  "desktop.browser.reveal_tab": { ok: true },
+  "desktop.browser.close_tab": { ok: true },
+  "desktop.browser.capture_tab": {
+    mimeType: "image/jpeg",
+    width: 800,
+    height: 600,
+    base64: "",
+  },
+  "desktop.browser.acquire_control": {
+    lease: {
+      leaseId: "lease",
+      controllerLabel: "Agent",
+      expiresAt: 1700000000000,
+    },
+  },
+  "desktop.browser.open_connection": {
+    wsEndpoint: "ws://127.0.0.1:1234/scoped",
+    expiresAt: 1700000000000,
+  },
+  "desktop.browser.release_control": { ok: true },
+  "desktop.browser.list_import_sources": {
+    sources: [
+      {
+        id: "chrome",
+        name: "Google Chrome",
+        profiles: [{ directory: "Default", name: "Person 1", cookieCount: 12 }],
+      },
+      {
+        id: "safari",
+        name: "Safari",
+        profiles: [],
+        unavailable: "notInstalled",
+      },
+    ],
+  },
+  "desktop.browser.import_cookies": {
+    ok: true,
+    imported: 12,
+    skipped: 1,
+    skippedDomains: ["example.com"],
+  },
+  "plugin.host.call": { output: { ok: true } },
+  "plugin.host.cancel": { cancelled: true },
+  "plugin.host.dispose": { disposed: true },
   "connect-tunnel.ensure-identity": {
     label: "sawyer-air",
     baseDomain: "getbb.app",
@@ -264,13 +333,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
       { name: "bb-cli", path: "/home/user/.agents/skills/bb-cli" },
     ],
   },
-  "host.caffeinate": {
-    enabled: true,
-    supported: true,
-  },
-  "host.list_branches": {
-    branches: ["main"],
-    branchesTruncated: false,
+  "host.inspect_git_source": {
     checkout: {
       kind: "branch",
       branchName: "main",
@@ -278,11 +341,16 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
     },
     defaultBranch: "main",
     defaultBranchRelation: "equal",
+    isWorktree: false,
     hasUncommittedChanges: false,
     operation: {
       kind: "none",
     },
     originDefaultBranch: "origin/main",
+  },
+  "host.list_branch_options": {
+    branches: ["main"],
+    branchesTruncated: false,
     remoteBranches: ["origin/main"],
     remoteBranchesTruncated: false,
     selectedBranch: {
@@ -322,6 +390,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
         id: "codex/gpt-5",
         model: "gpt-5",
         displayName: "GPT-5",
+        routeProviderId: "openai-codex",
         description: "Test model",
         supportedReasoningEfforts: [
           {
@@ -335,18 +404,23 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
     ],
     selectedOnlyModels: [],
   },
-  "known_acp_agents.status": {
-    agents: [
-      {
-        id: "acp-opencode",
-        executableName: "opencode",
-        installed: true,
-        executablePath: "/opt/homebrew/bin/opencode",
-      },
-    ],
+  "provider.health": {
+    supported: true,
+    health: {
+      status: "ready",
+      statusMessage: null,
+      accountEmail: "agent@example.com",
+      planLabel: "Pro",
+      installedVersion: "1.2.3",
+      minimumSupportedVersion: "1.0.0",
+      canInstall: true,
+      canUpdate: true,
+      loginCommand: "agent login",
+    },
   },
   "provider.usage": {
-    codex: {
+    supported: true,
+    usage: {
       status: "ok",
       accountEmail: "codex@example.com",
       planLabel: "Pro",
@@ -358,67 +432,26 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
         },
       ],
     },
-    claudeCode: { status: "unauthenticated" },
-    cursor: { status: "not_installed" },
   },
-  "provider_cli.status": {
-    codex: {
-      displayName: "Codex",
-      executableName: "codex",
-      executablePath: null,
-      installed: false,
-      installSource: "notInstalled",
-      currentVersion: null,
-      latestVersion: "0.136.0",
-      minimumSupportedVersion: "0.136.0",
-      npmPackageName: "@openai/codex",
-      npmGlobalPackageVersion: null,
-      installAction: {
-        kind: "install",
-        label: "Install",
-        commandKind: "exec",
-        command: "npm install -g @openai/codex@latest",
-      },
-      needsUpdate: false,
-      versionUnsupported: false,
+  "provider.installation.status": {
+    executableName: "codex",
+    executablePath: null,
+    installed: false,
+    installSource: "notInstalled",
+    currentVersion: null,
+    latestVersion: "0.136.0",
+    minimumSupportedVersion: "0.136.0",
+    npmPackageName: "@openai/codex",
+    npmGlobalPackageVersion: null,
+    installAction: {
+      kind: "install",
+      label: "Install",
+      command: "npm install -g @openai/codex@latest",
     },
-    claudeCode: {
-      displayName: "Claude Code",
-      executableName: "claude",
-      executablePath: "/opt/homebrew/bin/claude",
-      installed: true,
-      installSource: "external",
-      currentVersion: "1.0.0",
-      latestVersion: null,
-      minimumSupportedVersion: null,
-      npmPackageName: null,
-      npmGlobalPackageVersion: null,
-      installAction: null,
-      needsUpdate: false,
-      versionUnsupported: false,
-    },
-    cursor: {
-      displayName: "Cursor",
-      executableName: "cursor-agent",
-      executablePath: null,
-      installed: false,
-      installSource: "notInstalled",
-      currentVersion: null,
-      latestVersion: null,
-      minimumSupportedVersion: null,
-      npmPackageName: "@cursor/agent",
-      npmGlobalPackageVersion: null,
-      installAction: {
-        kind: "install",
-        label: "Install",
-        commandKind: "shell",
-        command: "curl https://cursor.com/install | bash",
-      },
-      needsUpdate: false,
-      versionUnsupported: false,
-    },
+    needsUpdate: false,
+    versionUnsupported: false,
   },
-  "provider_cli.install": {
+  "provider.installation.run": {
     events: [
       {
         type: "started",
@@ -433,19 +466,6 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
         success: true,
       },
     ],
-  },
-  "workspace.discover_repos": {
-    repos: [
-      {
-        path: "/home/user/projects/bb",
-        name: "bb",
-        lastActivityAt: "2026-08-05T00:00:00.000Z",
-        originUrl: "https://github.com/example/bb",
-        agentSeen: true,
-        agentSeenAt: "2026-08-04T00:00:00.000Z",
-      },
-    ],
-    truncated: false,
   },
   "workspace.status": WORKSPACE_UNAVAILABLE_RESULT,
   "workspace.diff": WORKSPACE_UNAVAILABLE_RESULT,
@@ -468,6 +488,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
           status: "completed",
           conclusion: "success",
           url: null,
+          startedAt: "2026-06-16T12:25:00Z",
         },
       ],
       reviewDecision: "APPROVED",
@@ -476,61 +497,67 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
       mergeable: "MERGEABLE",
     },
   },
+  "server_move.inspect": {
+    dataDir: "/home/me/.bb-machines/bb.example.com",
+    platform: "linux",
+    timeZone: "America/Los_Angeles",
+    bbAppVersion: "0.0.5",
+    serverEntryAvailable: false,
+    serviceManager: "systemd-user",
+    existingServerData: null,
+    dataDirHasServerData: false,
+    portAvailable: true,
+    ghAuthenticated: null,
+    codexCredentialsPresent: false,
+    pathsExist: { "/home/me/plugins/local": false },
+    diskFreeBytes: 1_000_000,
+  },
+  "server_move.probe": { reachable: true, message: null, state: "ready" },
+  "server_move.prepare": {
+    localServerUrl: "http://127.0.0.1:38886",
+    pid: 4242,
+  },
+  "server_move.activate": { ok: true },
+  "server_move.abort": { ok: true },
+  "server_move.delete_old_copy": { deleted: true },
 };
 
 const SETTLED_RESPONSE_RESULT_FIXTURES: SettledResponseResultFixtures = {
+  "thread.rewind.discard": {},
+  "thread.rewind.prepare": {
+    providerThreadId: "provider-thread-rewind",
+  },
   "thread.start": {
     providerThreadId: "provider-thread-123",
   },
   "turn.submit": {
     appliedAs: "new-turn",
   },
-  "thread.stop": {},
+  "thread.stop": { providerCheckpointId: null },
+  "thread.storage.delete": { providerCheckpointId: null },
   "thread.goal.clear": { cleared: true },
   "thread.plan.cancel": { cancelled: true },
   "thread.rename": {},
   "thread.archive": {},
   "thread.unarchive": {},
   "interactive.resolve": {},
-  "codex.inference.complete": {
-    model: "gpt-5",
-    value: { title: "Short title" },
-  },
-  "codex.voice.transcribe": {
-    model: "gpt-5-transcribe",
-    text: "hello world",
-  },
-  "environment.provision": {
+  "environment.attach": {
     path: "/tmp/env",
     isGitRepo: true,
-    isWorktree: true,
+    isWorktree: false,
     branchName: "bb/env-123",
     defaultBranch: "main",
-    transcript: [
-      {
-        type: "step",
-        key: "setup",
-        text: "/bin/bash .bb-env-setup.sh",
-        status: "completed",
-      },
-    ],
   },
-  "environment.provision.cancel": {
+  "environment.attach.cancel": {
     aborted: true,
   },
   "project.clone": {
     path: "/home/me/.bb/checkouts/project",
     gitRemoteUrl: "git@example.com:me/project.git",
   },
-  "environment.destroy": {},
   "workspace.commit": {
     commitSha: "abcdef123456",
     commitSubject: "Checkpoint work",
-  },
-  "workspace.squash_merge": {
-    commitSha: "abcdef123456",
-    commitSubject: "Merge feature",
-    merged: true,
   },
   "workspace.pull_request_action": {},
 };
@@ -550,6 +577,7 @@ const WORKSPACE_DIFF_FILES_AVAILABLE_RESULT: JsonObject = {
   ],
   shortstat: "1 file changed, 3 insertions(+), 1 deletion(-)",
   mergeBaseRef: "abc123",
+  truncated: false,
 };
 
 const WORKSPACE_DIFF_PATCH_AVAILABLE_RESULT: JsonObject = {
@@ -565,6 +593,18 @@ const WORKSPACE_DIFF_PATCH_AVAILABLE_RESULT: JsonObject = {
 
 const ADDITIONAL_ONLINE_RPC_RESPONSE_ROUND_TRIP_CASES: OnlineRpcResponseRoundTripCase[] =
   [
+    {
+      name: "host.read_file not-modified result",
+      commandType: "host.read_file",
+      result: {
+        path: "/tmp/preview.png",
+        contentEncoding: "base64",
+        mimeType: "image/png",
+        sizeBytes: 1024,
+        sha256: "a".repeat(64),
+        notModified: true,
+      },
+    },
     {
       name: "workspace.status available result",
       commandType: "workspace.status",
@@ -672,135 +712,164 @@ function terminalDataBase64(byteLength: number): string {
 }
 
 const INTENTIONAL_OPTIONAL_HOST_DAEMON_FIELDS: Record<string, string> = {
-  "hostDaemonCommandSchema.acpLaunchSpec":
-    "thread.start and turn.submit include an ACP launch spec only for dynamic ACP providers; built-ins resolve from daemon-side profiles.",
-  "hostDaemonCommandSchema.acpLaunchSpec.cwd":
-    "dynamic ACP launch specs may omit cwd so the daemon uses the thread workspace cwd.",
-  "hostDaemonCommandSchema.acpLaunchSpec.modelCli":
-    "dynamic ACP agents may omit modelCli so ACP uses the shared default-model sentinel path.",
-  "hostDaemonCommandSchema.acpLaunchSpec.modelCli.selectFlag":
-    "dynamic ACP model selection omits selectFlag when the agent cannot pin a model at launch.",
-  "hostDaemonCommandSchema.acpLaunchSpec.reasoningCli":
-    "dynamic ACP agents may omit reasoningCli when reasoning is protocol-native, encoded in model ids, or agent-managed.",
-  "hostDaemonCommandSchema.acpLaunchSpec.reasoningCli.defaultLevel":
-    "ACP reasoning CLI config may omit defaultLevel so the bridge uses medium when supported or the first supported level.",
-  "hostDaemonCommandSchema.acpLaunchSpec.reasoningCli.levelValues":
-    "ACP reasoning CLI config only needs levelValues when bb reasoning levels differ from the agent's CLI vocabulary.",
-  "hostDaemonCommandSchema.acpLaunchSpec.nativeReasoning":
-    "dynamic ACP agents may omit nativeReasoning when they advertise thought_level themselves or do not support bb-managed ACP reasoning.",
-  "hostDaemonCommandSchema.acpLaunchSpec.nativeReasoning.defaultLevel":
-    "ACP native reasoning config may omit defaultLevel so the bridge uses medium when supported or the first supported level.",
-  "hostDaemonCommandSchema.acpLaunchSpec.nativeReasoning.levelValues":
-    "ACP native reasoning config only needs levelValues when bb reasoning levels differ from the agent's ACP config vocabulary.",
-  "hostDaemonCommandSchema.acpLaunchSpec.permissionCli":
-    "dynamic ACP agents may omit permissionCli when their own prompt policy does not need launch-time permission flags.",
-  "hostDaemonCommandSchema.acpLaunchSpec.permissionCli.full":
-    "ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonCommandSchema.acpLaunchSpec.permissionCli.workspaceWrite":
-    "ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonCommandSchema.acpLaunchSpec.permissionCli.readonly":
-    "ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonCommandSchema.acpLaunchSpec.permissionCli.insertAfterArgs":
-    "ACP permission CLI config omits insertAfterArgs when permission args should be inserted before all configured agent args.",
-  "hostDaemonCommandSchema.checkout":
-    "environment.provision only includes checkout instructions for unmanaged workspaces that requested a branch mutation.",
+  "hostDaemonCommandSchema.resolution.description":
+    "the interaction.resolve command's resolution is the persisted union, so it also admits the plugin_submitted arm and the description a plugin's describeSubmission returned. It never reaches the wire: a plugin interaction is settled in the server against its waiting requestInput promise and never queues a daemon command, so an older daemon never sees the field.",
+  "hostDaemonCommandSchema.resolution.description.detail":
+    "a described submission carries Markdown detail only when the plugin returned some; absence means the row title is the whole row.",
+  "hostDaemonCommandSchema.resolution.description.payload":
+    "a described submission carries a payload only when the plugin has something for its own timeline renderer; absence means the row renders from title and detail alone.",
+  "hostDaemonCommandSchema.resolution.description.title":
+    "a described submission overrides the row title only when the plugin returned one; absence means the presentation's completed label stands.",
+  "hostDaemonCommandSchema.dynamicTools.presentation":
+    "a dynamic tool declares a row presentation only when its plugin wrote one; absence means bb renders the call with the standard tool name and the plugin's branding glyph.",
+  "hostDaemonCommandSchema.dynamicTools.presentation.badge":
+    "a dynamic tool's presentation carries a badge only when there is something to flag about how the call will run; absence means the ordinary case, not a blank badge.",
+  "hostDaemonCommandSchema.dynamicTools.presentation.detail":
+    "a dynamic tool's presentation has a detail only when the plugin summarized the call; a missing detail means the label and title are the whole summary, not an empty string.",
+  "hostDaemonCommandSchema.dynamicTools.presentation.suppress":
+    "a dynamic tool's presentation marks suppress only for low-value rows the plugin wants collapsed; absence means render normally.",
+  "hostDaemonCommandSchema.dynamicTools.presentation.tint":
+    "a dynamic tool's presentation carries a tint only when the plugin wants an accent colour; absence means the neutral row tint, which is not a colour value.",
+  "hostDaemonCommandSchema.dynamicTools.presentation.title":
+    "a dynamic tool's presentation has a title only when the call has a headline (a path, a query); absence means the label stands alone.",
+  "hostDaemonCommandSchema.input.mimeType":
+    "a localFile prompt input carries a mime type only when the uploader determined one; absence means the daemon must sniff or fall back, not that the file is untyped.",
+  "hostDaemonCommandSchema.input.name":
+    "a localFile prompt input names itself only when the uploader knew a name; absence means the path is the file's only identity, not that it is unnamed.",
+  "hostDaemonCommandSchema.input.sizeBytes":
+    "a localFile prompt input carries a size only when the uploader measured one; absence means unknown, and no reader may read it as zero.",
+  "hostDaemonCommandSchema.input.visibility":
+    "a prompt input declares visibility only to hide itself from the person: the single value agent-only marks an input the transcript does not show, so absence is the ordinary visible input.",
+  "hostDaemonCommandSchema.inputGroups.mimeType":
+    "a localFile prompt input carries a mime type only when the uploader determined one; absence means the daemon must sniff or fall back, not that the file is untyped.",
+  "hostDaemonCommandSchema.inputGroups.name":
+    "a localFile prompt input names itself only when the uploader knew a name; absence means the path is the file's only identity, not that it is unnamed.",
+  "hostDaemonCommandSchema.inputGroups.sizeBytes":
+    "a localFile prompt input carries a size only when the uploader measured one; absence means unknown, and no reader may read it as zero.",
+  "hostDaemonCommandSchema.inputGroups.visibility":
+    "a prompt input declares visibility only to hide itself from the person: the single value agent-only marks an input the transcript does not show, so absence is the ordinary visible input.",
+  "hostDaemonCommandSchema.resumeContext.dynamicTools.presentation":
+    "a dynamic tool declares a row presentation only when its plugin wrote one; absence means bb renders the call with the standard tool name and the plugin's branding glyph.",
+  "hostDaemonCommandSchema.resumeContext.dynamicTools.presentation.badge":
+    "a dynamic tool's presentation carries a badge only when there is something to flag about how the call will run; absence means the ordinary case, not a blank badge.",
+  "hostDaemonCommandSchema.resumeContext.dynamicTools.presentation.detail":
+    "a dynamic tool's presentation has a detail only when the plugin summarized the call; a missing detail means the label and title are the whole summary, not an empty string.",
+  "hostDaemonCommandSchema.resumeContext.dynamicTools.presentation.suppress":
+    "a dynamic tool's presentation marks suppress only for low-value rows the plugin wants collapsed; absence means render normally.",
+  "hostDaemonCommandSchema.resumeContext.dynamicTools.presentation.tint":
+    "a dynamic tool's presentation carries a tint only when the plugin wants an accent colour; absence means the neutral row tint, which is not a colour value.",
+  "hostDaemonCommandSchema.resumeContext.dynamicTools.presentation.title":
+    "a dynamic tool's presentation has a title only when the call has a headline (a path, a query); absence means the label stands alone.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.questions.options":
+    "a user question omits options when it takes free text only; absence is the question's shape, not missing choices.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.questions.options.description":
+    "a question option carries a description only when its label needs a gloss; absence means the label stands alone.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.questions.shortLabel":
+    "a user question omits shortLabel when its prompt is short enough to title the row itself.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.commands.project.skipIfManifest":
+    "a provider-native root names a vendor-plugin marker file only when the plugin that knows that vendor layout declares one; absence means every skill-shaped directory under the root is a skill, and core names no vendor path itself.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.commands.user.skipIfManifest":
+    "a provider-native root names a vendor-plugin marker file only when the plugin that knows that vendor layout declares one; absence means every skill-shaped directory under the root is a skill, and core names no vendor path itself.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.resolved.commands.fallbackName":
+    "a resolved skill-file root carries a fallback name only when the file's frontmatter names none and something else supplies it; absence means the parent directory's name is used.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.resolved.commands.skipIfManifest":
+    "a provider-native root names a vendor-plugin marker file only when the plugin that knows that vendor layout declares one; absence means every skill-shaped directory under the root is a skill, and core names no vendor path itself.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.resolved.skills.fallbackName":
+    "a resolved skill-file root carries a fallback name only when the file's frontmatter names none and something else supplies it; absence means the parent directory's name is used.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.resolved.skills.skipIfManifest":
+    "a provider-native root names a vendor-plugin marker file only when the plugin that knows that vendor layout declares one; absence means every skill-shaped directory under the root is a skill, and core names no vendor path itself.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.skills.project.skipIfManifest":
+    "a provider-native root names a vendor-plugin marker file only when the plugin that knows that vendor layout declares one; absence means every skill-shaped directory under the root is a skill, and core names no vendor path itself.",
+  "hostDaemonOnlineRpcCommandSchema.nativeRoots.skills.user.skipIfManifest":
+    "a provider-native root names a vendor-plugin marker file only when the plugin that knows that vendor layout declares one; absence means every skill-shaped directory under the root is a skill, and core names no vendor path itself.",
   "hostDaemonCommandSchema.targetPath":
     "project.clone omits targetPath when the daemon should derive its default checkout location for the project.",
   "hostDaemonOnlineRpcCommandSchema.expectedSha256":
     "host.write_file may omit expectedSha256 for unconditional writes; a hash is the compare-and-swap guard and null means create-only.",
+  "hostDaemonOnlineRpcCommandSchema.ifNoneMatch":
+    "host.read_file omits ifNoneMatch for unconditional reads; when present the daemon may omit unchanged file content.",
   "hostDaemonOnlineRpcCommandSchema.mode":
     "host.write_file may omit mode to preserve existing permissions; when present it only controls newly created files.",
   "hostDaemonOnlineRpcCommandSchema.mergeBaseBranch":
     "workspace.status may omit mergeBaseBranch when the caller only needs working-tree state.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec":
-    "provider.list_models includes an ACP launch spec only for dynamic ACP providers; built-ins resolve from daemon-side profiles.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.cwd":
-    "dynamic ACP launch specs may omit cwd so the daemon uses the caller's workspace cwd.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.modelCli":
-    "dynamic ACP agents may omit modelCli so ACP uses the shared default-model sentinel path.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.modelCli.selectFlag":
-    "dynamic ACP model selection omits selectFlag when the agent cannot pin a model at launch.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.reasoningCli":
-    "dynamic ACP agents may omit reasoningCli when reasoning is protocol-native, encoded in model ids, or agent-managed.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.reasoningCli.defaultLevel":
-    "ACP reasoning CLI config may omit defaultLevel so the bridge uses medium when supported or the first supported level.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.reasoningCli.levelValues":
-    "ACP reasoning CLI config only needs levelValues when bb reasoning levels differ from the agent's CLI vocabulary.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.nativeReasoning":
-    "dynamic ACP agents may omit nativeReasoning when they advertise thought_level themselves or do not support bb-managed ACP reasoning.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.nativeReasoning.defaultLevel":
-    "ACP native reasoning config may omit defaultLevel so the bridge uses medium when supported or the first supported level.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.nativeReasoning.levelValues":
-    "ACP native reasoning config only needs levelValues when bb reasoning levels differ from the agent's ACP config vocabulary.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.permissionCli":
-    "dynamic ACP agents may omit permissionCli when their own prompt policy does not need launch-time permission flags.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.permissionCli.full":
-    "ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.permissionCli.workspaceWrite":
-    "ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.permissionCli.readonly":
-    "ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonOnlineRpcCommandSchema.acpLaunchSpec.permissionCli.insertAfterArgs":
-    "ACP permission CLI config omits insertAfterArgs when permission args should be inserted before all configured agent args.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.subject.presentation.badge":
+    "a tool_use approval's presentation carries a badge only when the bridge has something to flag about how the call will run, such as a command opting out of the session sandbox; absence means the ordinary case, not a blank badge.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.subject.presentation.detail":
+    "a tool_use approval's presentation has a detail only when the bridge summarized the call; a missing detail means the label and title are the whole summary, not an empty string.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.subject.presentation.suppress":
+    "a tool_use approval's presentation marks suppress only for low-value rows the bridge wants collapsed; absence means render normally.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.subject.presentation.tint":
+    "a tool_use approval's presentation carries a tint only when the bridge wants an accent colour; absence means the neutral row tint, which is not a colour value.",
+  "hostDaemonInteractiveRequestSchema.interaction.payload.subject.presentation.title":
+    "a tool_use approval's presentation has a title only when the call has a headline (a path, a query); absence means the label stands alone.",
+  "hostDaemonOnlineRpcCommandSchema.cwd":
+    "provider.list_models may omit cwd when only user-level provider configuration applies.",
   "hostDaemonOnlineRpcCommandSchema.query":
     "host.list_files may omit a search string to list files without filtering.",
   "hostDaemonOnlineRpcCommandSchema.path":
     "host.browse_directory may omit path to list the host's home directory, which a remote caller cannot resolve.",
   "hostDaemonOnlineRpcCommandSchema.ref":
     "host.read_file may omit ref to read from disk; setting ref switches to git history at that ref.",
+  "hostDaemonOnlineRpcCommandSchema.requirement":
+    "provider installation status omits requirement for general compatibility and names one only when checking a specific operation.",
   "hostDaemonOnlineRpcCommandSchema.rootPath":
     "host.read_file and host.file_metadata may omit rootPath only for explicit absolute disk reads; ref-based reads still require it.",
   "hostDaemonOnlineRpcCommandSchema.selectedBranch":
-    "host.list_branches may omit exact selected-branch classification when the caller only needs a branch option page.",
+    "host.list_branch_options may omit exact selected-branch classification when the caller only needs a branch option page.",
   "hostDaemonCommandSchema.threadStoragePath":
     "thread.start may include a storage path so the daemon creates the directory before the agent starts.",
   "hostDaemonCommandSchema.fork":
     "thread.start omits fork unless the new thread should clone an existing provider session; absent means a normal start.",
+  "hostDaemonCommandSchema.fork.sourceProviderCheckpointId":
+    "thread.start.fork names a checkpoint only when the clone should stop at an earlier source turn; absent means clone the session tip.",
   "hostDaemonCommandSchema.inputGroups":
     "thread.start and turn.submit omit inputGroups for ordinary single user-message turns; presence preserves grouped user messages within one turn.",
   "hostDaemonCommandSchema.disallowedTools":
     "thread runtime context may omit provider-specific built-in tool removals for providers that do not need them.",
-  "hostDaemonCommandSchema.options.claudeCodeMockCliTraffic":
-    "thread runtime options may omit mock CLI traffic settings unless the server explicitly enables Claude traffic replay.",
-  "hostDaemonCommandSchema.options.claudeCodePermissionMode":
-    "thread runtime options may omit the Claude Code native permission override unless a provider command requests plan mode.",
-  "hostDaemonCommandSchema.options.memoryEnabled":
-    "legacy runtime commands may omit provider memory policy; current servers always send the persisted provider preference.",
-  "hostDaemonCommandSchema.options.providerSubagentsEnabled":
-    "legacy runtime commands may omit provider subagent policy; current servers always send the persisted provider preference.",
+  "hostDaemonCommandSchema.options.promptMode":
+    "thread runtime options carry a prompt mode only when the prompt entered one through the provider's declared composer action.",
   "hostDaemonCommandSchema.resumeContext.disallowedTools":
     "turn.submit resume context may omit provider-specific built-in tool removals for providers that do not need them.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec":
-    "turn.submit resume context carries an ACP launch spec only for dynamic ACP providers that may need lazy resume.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.cwd":
-    "resume-context ACP launch specs may omit cwd so the daemon uses the resumed thread workspace cwd.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.modelCli":
-    "resume-context ACP launch specs may omit modelCli so ACP uses the shared default-model sentinel path.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.modelCli.selectFlag":
-    "resume-context ACP model selection omits selectFlag when the agent cannot pin a model at launch.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.reasoningCli":
-    "resume-context ACP launch specs may omit reasoningCli when reasoning is protocol-native, encoded in model ids, or agent-managed.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.reasoningCli.defaultLevel":
-    "resume-context ACP reasoning CLI config may omit defaultLevel so the bridge uses medium when supported or the first supported level.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.reasoningCli.levelValues":
-    "resume-context ACP reasoning CLI config only needs levelValues when bb reasoning levels differ from the agent's CLI vocabulary.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.nativeReasoning":
-    "resume-context ACP launch specs may omit nativeReasoning when the agent advertises thought_level itself or does not support bb-managed ACP reasoning.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.nativeReasoning.defaultLevel":
-    "resume-context ACP native reasoning config may omit defaultLevel so the bridge uses medium when supported or the first supported level.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.nativeReasoning.levelValues":
-    "resume-context ACP native reasoning config only needs levelValues when bb reasoning levels differ from the agent's ACP config vocabulary.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.permissionCli":
-    "resume-context ACP launch specs may omit permissionCli when the agent's prompt policy does not need launch-time permission flags.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.permissionCli.full":
-    "resume-context ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.permissionCli.workspaceWrite":
-    "resume-context ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.permissionCli.readonly":
-    "resume-context ACP permission CLI config only needs args for modes that differ from the agent default.",
-  "hostDaemonCommandSchema.resumeContext.acpLaunchSpec.permissionCli.insertAfterArgs":
-    "resume-context ACP permission CLI config omits insertAfterArgs when permission args should be inserted before all configured agent args.",
 };
+
+describe("cache usage wire compatibility", () => {
+  it.each([
+    {},
+    { cacheReadInputTokens: 31, cacheWriteInputTokens: 9 },
+    { cacheWriteInputTokens: 0 },
+  ])("preserves legacy and reported cache fields %j", (counts) => {
+    const usage = {
+      totalTokens: 140,
+      inputTokens: 80,
+      cachedInputTokens: 40,
+      outputTokens: 20,
+      reasoningOutputTokens: 0,
+      ...counts,
+    };
+    const batch = {
+      sessionId: "session-usage",
+      eventGroups: [
+        {
+          threadId: "thread-usage",
+          events: [
+            {
+              type: "thread/tokenUsage/updated",
+              threadId: "thread-usage",
+              providerThreadId: "provider-usage",
+              scope: turnScope("turn-usage"),
+              tokenUsage: {
+                total: usage,
+                last: usage,
+                modelContextWindow: null,
+              },
+            },
+          ],
+        },
+      ],
+    };
+    expect(hostDaemonEventBatchRequestSchema.parse(batch)).toEqual(batch);
+  });
+});
 
 describe("host-daemon local schemas", () => {
   it("parses workspace open target routes", () => {
@@ -1035,11 +1104,90 @@ describe("host-daemon local schemas", () => {
   });
 });
 
+const BRIDGE_LAUNCH = {
+  pluginId: "provider-pi",
+  source: { kind: "artifact", digest: "a".repeat(64), byteLength: 4096 },
+  providerOptions: {},
+  envPassthrough: [],
+  capabilities: {
+    providerInstallation: false,
+    supportsServiceTier: false,
+    permissionModes: ["full"],
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "none",
+  },
+} as const;
+
+const ACP_BRIDGE_LAUNCH = {
+  ...BRIDGE_LAUNCH,
+  pluginId: "provider-acp",
+  providerOptions: { acpLaunchSpec: ACP_LAUNCH_SPEC },
+} as const;
+
+const CONTRIBUTED_ENV = [
+  {
+    name: "PLUGIN_API_URL",
+    value: { serverPath: "/plugins/auth-proxy/api" },
+    source: { plugin: "auth-proxy" },
+    reason: "Route provider traffic through the plugin",
+  },
+] as const;
+
 describe("host-daemon command schemas", () => {
-  // Version 76 lets the daemon report a repository that appears after the
-  // server created the environment. Older daemons do not send that message.
-  it("uses protocol version 76 for live workspace metadata refresh", () => {
-    expect(HOST_DAEMON_PROTOCOL_VERSION).toBe(76);
+  it("uses the current host-daemon protocol version", () => {
+    expect(HOST_DAEMON_PROTOCOL_VERSION).toBe(215);
+    expect(HOST_ARTIFACT_MAX_BYTES).toBe(256 * 1024 * 1024);
+  });
+
+  it("uses relative host-plugin timeouts and bounds artifact declarations", () => {
+    const command = {
+      type: "plugin.host.call" as const,
+      pluginId: "fixture",
+      generation: "generation-1",
+      artifact: {
+        digest: "a".repeat(64),
+        byteLength: 1,
+      },
+      callId: "call-1",
+      method: "echo",
+      input: null,
+      timeoutMs: 10_000,
+    };
+    expect(hostDaemonOnlineRpcCommandSchema.safeParse(command).success).toBe(
+      true,
+    );
+    expect(
+      hostDaemonOnlineRpcCommandSchema.safeParse({
+        ...command,
+        timeoutMs: undefined,
+        deadlineUnixMs: Date.now() + 10_000,
+      }).success,
+    ).toBe(false);
+    expect(
+      hostDaemonOnlineRpcCommandSchema.safeParse({
+        ...command,
+        artifact: {
+          ...command.artifact,
+          byteLength: HOST_ARTIFACT_MAX_BYTES + 1,
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("requires an explicit intent on a thread stop command", () => {
+    const base = {
+      environmentId: "env_1",
+      threadId: "thr_1",
+      type: "thread.stop" as const,
+    };
+    expect(threadStopCommandSchema.safeParse(base).success).toBe(false);
+    expect(
+      threadStopCommandSchema.safeParse({ ...base, intent: "release" }).success,
+    ).toBe(true);
+    expect(
+      threadStopCommandSchema.safeParse({ ...base, intent: "pause" }).success,
+    ).toBe(false);
   });
 
   it("binds Plan cancellation to a required turn id and typed result", () => {
@@ -1088,49 +1236,14 @@ describe("host-daemon command schemas", () => {
     });
   });
 
-  it("normalizes ACP launch specs at the contract boundary", () => {
-    expect(
-      normalizeHostDaemonAcpLaunchSpec({
-        displayName: "Custom ACP",
-        command: "custom-agent",
-        args: [],
-        env: {},
-        modelCli: {
-          listArgs: [],
-          selectFlag: "--model",
-          primaryModels: ["model-a"],
-        },
-        reasoningCli: {
-          flag: "--reasoning-effort",
-          supportedLevels: ["low", "medium", "high"],
-          levelValues: { max: "high" },
-          defaultLevel: "high",
-        },
-      }),
-    ).toEqual({
-      displayName: "Custom ACP",
-      command: "custom-agent",
-      args: [],
-      env: {},
-      reasoningCli: {
-        flag: "--reasoning-effort",
-        supportedLevels: ["low", "medium", "high"],
-        levelValues: { max: "high" },
-        defaultLevel: "high",
-      },
-    });
-  });
-
   it("parses valid workspace and provisioning commands", () => {
     expect(
       hostDaemonEnrollRequestSchema.parse({
         hostId: "host_123",
         hostName: "test-host",
-        hostType: "persistent",
       }),
     ).toMatchObject({
       hostId: "host_123",
-      hostType: "persistent",
     });
 
     expect(
@@ -1148,7 +1261,6 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         message: "Checkpoint work",
       }),
@@ -1157,9 +1269,10 @@ describe("host-daemon command schemas", () => {
       message: "Checkpoint work",
     });
 
-    expect(
+    expect(() =>
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: {
           threadId: "thr_123",
@@ -1172,65 +1285,32 @@ describe("host-daemon command schemas", () => {
         baseBranch: null,
         setupTimeoutMs: 900000,
       }),
-    ).toMatchObject({
-      type: "environment.provision",
-      workspaceProvisionType: "managed-worktree",
-    });
+    ).toThrow();
 
-    expect(
+    expect(() =>
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_personal",
         initiator: null,
         workspaceProvisionType: "personal",
         targetPath: "/tmp/bb/personal-workspaces/env_personal",
       }),
-    ).toMatchObject({
-      type: "environment.provision",
-      workspaceProvisionType: "personal",
-    });
+    ).toThrow();
 
     expect(
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
-        workspaceProvisionType: "unmanaged",
         path: "/tmp/project",
-        checkout: {
-          kind: "existing",
-          name: "feature/test",
-        },
+        setupScriptTimeoutMs: null,
       }),
     ).toMatchObject({
-      type: "environment.provision",
-      workspaceProvisionType: "unmanaged",
-      checkout: {
-        kind: "existing",
-        name: "feature/test",
-      },
-    });
-
-    expect(
-      hostDaemonCommandSchema.parse({
-        type: "environment.provision",
-        environmentId: "env_123",
-        initiator: null,
-        workspaceProvisionType: "unmanaged",
-        path: "/tmp/project",
-        checkout: {
-          kind: "new",
-          name: "bb/env-123",
-          baseBranch: "release",
-        },
-      }),
-    ).toMatchObject({
-      type: "environment.provision",
-      workspaceProvisionType: "unmanaged",
-      checkout: {
-        kind: "new",
-        baseBranch: "release",
-      },
+      type: "environment.attach",
+      contributedEnv: [],
+      path: "/tmp/project",
     });
 
     expect(
@@ -1239,7 +1319,6 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         message: "Checkpoint work",
       }),
@@ -1255,7 +1334,6 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
       }),
     ).toMatchObject({
@@ -1270,7 +1348,6 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
       }),
     ).toMatchObject({
@@ -1286,7 +1363,6 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
       }),
     ).toMatchObject({
@@ -1302,7 +1378,6 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
       }),
     ).toThrow();
@@ -1312,11 +1387,17 @@ describe("host-daemon command schemas", () => {
         type: "host.list_files",
         path: "/tmp/workspace",
         limit: 1000,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
       }),
     ).toMatchObject({
       type: "host.list_files",
       path: "/tmp/workspace",
       limit: 1000,
+      includeHidden: true,
+      respectGitIgnore: false,
+      excludeNames: [],
     });
 
     expect(
@@ -1324,6 +1405,9 @@ describe("host-daemon command schemas", () => {
         type: "host.list_paths",
         path: "/tmp/workspace",
         limit: 1000,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
         includeFiles: true,
         includeDirectories: true,
       }),
@@ -1331,36 +1415,155 @@ describe("host-daemon command schemas", () => {
       type: "host.list_paths",
       path: "/tmp/workspace",
       limit: 1000,
+      includeHidden: true,
+      respectGitIgnore: false,
+      excludeNames: [],
       includeFiles: true,
       includeDirectories: true,
     });
 
+    const root = (
+      path: string,
+      options: Partial<{
+        recursive: boolean;
+        ancestors: boolean;
+        namePrefix: string;
+      }> = {},
+    ) => ({
+      path,
+      recursive: false,
+      ancestors: false,
+      namePrefix: "",
+      ...options,
+    });
+    const emptyRoots = { user: [], project: [] };
     expect(
       hostDaemonOnlineRpcCommandSchema.parse({
         type: "host.list_commands",
-        providerId: "claude-code",
+        providerId: "acp-amp",
         cwd: "/tmp/workspace",
+        nativeRoots: {
+          skills: {
+            user: [root(".agents/skills")],
+            project: [
+              root(".amp/skills", { recursive: true, ancestors: true }),
+            ],
+          },
+          commands: { ...emptyRoots, project: [root(".amp/commands")] },
+          resolved: {
+            skills: [
+              {
+                path: "/home/dev/.amp/plugins/one/skills",
+                origin: "user",
+                recursive: false,
+                ancestors: false,
+                namePrefix: "one:",
+                shape: "skills",
+              },
+            ],
+            commands: [],
+          },
+        },
       }),
     ).toMatchObject({
       type: "host.list_commands",
-      providerId: "claude-code",
-      cwd: "/tmp/workspace",
+      providerId: "acp-amp",
+      nativeRoots: {
+        skills: {
+          project: [{ path: ".amp/skills", recursive: true, ancestors: true }],
+        },
+        resolved: { skills: [{ namePrefix: "one:", shape: "skills" }] },
+      },
     });
 
     expect(
       hostDaemonOnlineRpcCommandSchema.parse({
-        type: "host.list_branches",
+        type: "host.list_skills",
+        providerId: "bb-shared",
+        cwd: "/tmp/workspace",
+        nativeRoots: {
+          skills: { ...emptyRoots, user: [root(".agents/skills")] },
+          commands: emptyRoots,
+          resolved: { skills: [], commands: [] },
+        },
+      }),
+    ).toMatchObject({
+      type: "host.list_skills",
+      nativeRoots: { skills: { user: [{ path: ".agents/skills" }] } },
+    });
+
+    expect(() =>
+      hostDaemonOnlineRpcCommandSchema.parse({
+        type: "host.list_commands",
+        providerId: "pi",
+        cwd: "/tmp/workspace",
+        nativeSkillRoots: { user: [".pi/agent/skills"], project: [] },
+      }),
+    ).toThrow();
+    const withRoots = (skills: Record<string, unknown>) => ({
+      type: "host.list_commands",
+      providerId: "pi",
+      cwd: "/tmp/workspace",
+      nativeRoots: {
+        skills: { ...emptyRoots, ...skills },
+        commands: emptyRoots,
+        resolved: { skills: [], commands: [] },
+      },
+    });
+    expect(() =>
+      hostDaemonOnlineRpcCommandSchema.parse(
+        withRoots({ absolute: [root("/home/dev/.pi/agent/skills")] }),
+      ),
+    ).toThrow(/Unrecognized key[^\n]*absolute/u);
+    expect(() =>
+      hostDaemonOnlineRpcCommandSchema.parse(
+        withRoots({ user: [root("/home/dev/.pi/agent/skills")] }),
+      ),
+    ).toThrow(/relative paths without dot segments/u);
+    expect(() =>
+      hostDaemonOnlineRpcCommandSchema.parse(
+        withRoots({ user: [root(".pi/skills", { ancestors: true })] }),
+      ),
+    ).toThrow(/Only project roots may walk ancestors/u);
+    expect(() =>
+      hostDaemonOnlineRpcCommandSchema.parse(
+        withRoots({ user: [root(".pi/skills"), root(".pi/skills")] }),
+      ),
+    ).toThrow(/must not repeat a path/u);
+    expect(() =>
+      hostDaemonOnlineRpcCommandSchema.parse(
+        withRoots({ user: [root(".pi/skills", { namePrefix: "bad prefix" })] }),
+      ),
+    ).toThrow(/ending in ':'/u);
+
+    expect(
+      hostDaemonOnlineRpcCommandSchema.parse({
+        type: "host.list_branch_options",
         path: "/tmp/workspace",
         query: "release",
         selectedBranch: "origin/main",
         limit: 50,
+        remoteRefresh: "background",
       }),
     ).toMatchObject({
-      type: "host.list_branches",
+      type: "host.list_branch_options",
       path: "/tmp/workspace",
       query: "release",
       selectedBranch: "origin/main",
       limit: 50,
+      remoteRefresh: "background",
+    });
+
+    expect(
+      hostDaemonOnlineRpcCommandSchema.parse({
+        type: "host.inspect_git_source",
+        path: "/tmp/workspace",
+        remoteRefresh: "background",
+      }),
+    ).toMatchObject({
+      type: "host.inspect_git_source",
+      path: "/tmp/workspace",
+      remoteRefresh: "background",
     });
 
     expect(
@@ -1380,11 +1583,19 @@ describe("host-daemon command schemas", () => {
         type: "host.read_file",
         path: "/tmp/bb-data/thread-storage/thread-123/notes.md",
         rootPath: "/tmp/bb-data/thread-storage/thread-123",
+        ifNoneMatch: {
+          kind: "sha256",
+          values: ["a".repeat(64)],
+        },
       }),
     ).toMatchObject({
       type: "host.read_file",
       path: "/tmp/bb-data/thread-storage/thread-123/notes.md",
       rootPath: "/tmp/bb-data/thread-storage/thread-123",
+      ifNoneMatch: {
+        kind: "sha256",
+        values: ["a".repeat(64)],
+      },
     });
 
     expect(
@@ -1427,24 +1638,20 @@ describe("host-daemon command schemas", () => {
 
     expect(
       hostDaemonOnlineRpcCommandSchema.parse({
-        type: "known_acp_agents.status",
-        agents: [{ id: "acp-opencode", executableName: "opencode" }],
-      }),
-    ).toMatchObject({
-      type: "known_acp_agents.status",
-      agents: [{ id: "acp-opencode", executableName: "opencode" }],
-    });
-
-    expect(
-      hostDaemonOnlineRpcCommandSchema.parse({
         type: "host.list_files",
         path: "/tmp/bb-data/thread-storage/thread-123",
         limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
       }),
     ).toMatchObject({
       type: "host.list_files",
       path: "/tmp/bb-data/thread-storage/thread-123",
       limit: 100,
+      includeHidden: true,
+      respectGitIgnore: false,
+      excludeNames: [],
     });
 
     expect(
@@ -1468,57 +1675,21 @@ describe("host-daemon command schemas", () => {
         decision: "allow_for_session",
       },
     });
+  });
 
-    expect(
-      hostDaemonCommandSchema.parse({
-        type: "codex.inference.complete",
-        model: "gpt-5.4-mini",
-        reasoningEffort: "none",
-        prompt: "Return a JSON object with a short title.",
-        outputSchema: {
-          type: "object",
-          additionalProperties: false,
-          required: ["title"],
-          properties: {
-            title: { type: "string" },
-          },
-        },
-        timeoutMs: 10000,
-      }),
-    ).toMatchObject({
-      type: "codex.inference.complete",
-      model: "gpt-5.4-mini",
-      reasoningEffort: "none",
-    });
-
-    for (const reasoningEffort of [undefined, "medium"]) {
+  it("rejects the removed codex AI-service command names", () => {
+    for (const type of ["codex.inference.complete", "codex.voice.transcribe"]) {
       expect(() =>
         hostDaemonCommandSchema.parse({
-          type: "codex.inference.complete",
-          model: "gpt-5.6-luna",
-          reasoningEffort,
+          type,
+          model: "gpt-5.4-mini",
+          reasoningEffort: "none",
           prompt: "Return a short title.",
           outputSchema: { type: "object" },
           timeoutMs: 10000,
         }),
       ).toThrow();
     }
-
-    expect(
-      hostDaemonCommandSchema.parse({
-        type: "codex.voice.transcribe",
-        model: "gpt-4o-mini-transcribe",
-        audioBase64: Buffer.from("audio").toString("base64"),
-        mimeType: "audio/webm",
-        filename: "prompt.webm",
-        prompt: null,
-        timeoutMs: 30000,
-      }),
-    ).toMatchObject({
-      type: "codex.voice.transcribe",
-      model: "gpt-4o-mini-transcribe",
-      mimeType: "audio/webm",
-    });
   });
 
   it("rejects old provider-agnostic AI command names", () => {
@@ -1547,18 +1718,34 @@ describe("host-daemon command schemas", () => {
 
   it("rejects online-RPC-only read commands from the settled command schema", () => {
     const onlineReadCommands = [
-      { type: "host.list_files", path: "/tmp/workspace", limit: 100 },
+      {
+        type: "host.list_files",
+        path: "/tmp/workspace",
+        limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
+      },
       {
         type: "host.list_paths",
         path: "/tmp/workspace",
         limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
         includeFiles: true,
         includeDirectories: true,
       },
       {
-        type: "host.list_branches",
+        type: "host.list_branch_options",
         path: "/tmp/workspace",
         limit: 50,
+        remoteRefresh: "none",
+      },
+      {
+        type: "host.inspect_git_source",
+        path: "/tmp/workspace",
+        remoteRefresh: "blocking",
       },
       {
         type: "host.file_metadata",
@@ -1576,17 +1763,18 @@ describe("host-daemon command schemas", () => {
         path: "README.md",
         dotfiles: "deny",
       },
-      { type: "provider.list_models", providerId: "codex" },
       {
-        type: "known_acp_agents.status",
-        agents: [{ id: "acp-opencode", executableName: "opencode" }],
+        type: "provider.list_models",
+        providerId: "codex",
+        bridgeLaunch: BRIDGE_LAUNCH,
       },
       {
         type: "workspace.status",
         environmentId: "env_123",
+        maxUntrackedLineStatFiles: 50,
+        maxUntrackedLineStatBytes: 8 * 1024 * 1024,
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "managed-worktree",
         },
       },
       {
@@ -1594,11 +1782,11 @@ describe("host-daemon command schemas", () => {
         environmentId: "env_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "managed-worktree",
         },
         target: { type: "uncommitted" },
         maxDiffBytes: 1000,
         maxFileListBytes: 1000,
+        maxUntrackedFiles: 5000,
       },
     ];
 
@@ -1610,42 +1798,20 @@ describe("host-daemon command schemas", () => {
     }
   });
 
-  it("requires Codex inference schemas and results to be JSON objects", () => {
-    for (const outputSchema of [null, "object", ["object"]]) {
-      expect(() =>
-        hostDaemonCommandSchema.parse({
-          type: "codex.inference.complete",
-          model: "gpt-5.4-mini",
-          reasoningEffort: "none",
-          prompt: "Return a title",
-          outputSchema,
-          timeoutMs: 10000,
-        }),
-      ).toThrow();
-    }
-
-    expect(() =>
-      hostDaemonCommandResultSchemaByType["codex.inference.complete"].parse({
-        model: "gpt-5.4-mini",
-        value: null,
-      }),
-    ).toThrow();
-
-    expect(
-      hostDaemonCommandResultSchemaByType["codex.inference.complete"].parse({
-        model: "gpt-5.4-mini",
-        value: { title: "Short title" },
-      }),
-    ).toEqual({
-      model: "gpt-5.4-mini",
-      value: { title: "Short title" },
-    });
-  });
-
-  it("rejects malformed environment.provision commands at parse time", () => {
+  it("rejects malformed environment.attach commands at parse time", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "environment.provision",
+        environmentId: "env_123",
+        initiator: null,
+        path: "/tmp/project",
+        checkout: null,
+      }),
+    ).toThrow();
+    expect(() =>
+      hostDaemonCommandSchema.parse({
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
         workspaceProvisionType: "managed-worktree",
@@ -1656,19 +1822,19 @@ describe("host-daemon command schemas", () => {
 
     expect(() =>
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
-        workspaceProvisionType: "unmanaged",
       }),
     ).toThrow();
 
     expect(() =>
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
-        workspaceProvisionType: "unmanaged",
         path: "/tmp/project",
         checkout: { kind: "new", name: "bb/env-123" },
       }),
@@ -1676,10 +1842,10 @@ describe("host-daemon command schemas", () => {
 
     expect(() =>
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
-        workspaceProvisionType: "unmanaged",
         path: "/tmp/project",
         checkout: { kind: "existing" },
       }),
@@ -1706,10 +1872,10 @@ describe("host-daemon command schemas", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "thread.start",
+        bridgeLaunch: BRIDGE_LAUNCH,
         threadId: "thr_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_123",
         providerId: "codex",
@@ -1717,7 +1883,7 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
@@ -1725,6 +1891,7 @@ describe("host-daemon command schemas", () => {
         },
         instructions: "Be concise.",
         dynamicTools: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
         requestId: CLIENT_REQUEST_ID,
@@ -1735,6 +1902,7 @@ describe("host-daemon command schemas", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "turn.submit",
+        bridgeLaunch: BRIDGE_LAUNCH,
         threadId: "thr_123",
         requestId: CLIENT_REQUEST_ID,
         input: [{ type: "text", text: "follow up", mentions: [] }],
@@ -1742,22 +1910,23 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
           permissionEscalation: null,
         },
         resumeContext: {
+          bridgeLaunch: BRIDGE_LAUNCH,
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
           projectId: "proj_123",
           providerId: "codex",
           providerThreadId: "prov_123",
           instructions: "Be concise.",
           dynamicTools: [],
+          contributedEnv: [],
           injectedSkillSources: [],
           instructionMode: "append",
         },
@@ -1770,11 +1939,11 @@ describe("host-daemon command schemas", () => {
     expect(
       hostDaemonCommandSchema.parse({
         type: "thread.start",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_123",
         providerId: "codex",
@@ -1800,7 +1969,7 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
@@ -1814,11 +1983,13 @@ describe("host-daemon command schemas", () => {
             inputSchema: { type: "object" },
           },
         ],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "replace",
       }),
     ).toMatchObject({
       type: "thread.start",
+      bridgeLaunch: BRIDGE_LAUNCH,
       input: [
         {
           mentions: [
@@ -1834,7 +2005,6 @@ describe("host-daemon command schemas", () => {
       ],
       workspaceContext: {
         workspacePath: "/tmp/workspace",
-        workspaceProvisionType: "unmanaged",
       },
     });
   });
@@ -1855,11 +2025,11 @@ describe("host-daemon command schemas", () => {
     ({ permissionMode, permissionScope, approvalReviewer }) => {
       const command = {
         type: "thread.start" as const,
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged" as const,
         },
         projectId: "proj_123",
         providerId: "codex",
@@ -1869,7 +2039,7 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default" as const,
           reasoningLevel: "medium" as const,
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode,
           permissionScope,
           approvalReviewer,
@@ -1877,6 +2047,7 @@ describe("host-daemon command schemas", () => {
         },
         instructions: "Be concise.",
         dynamicTools: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append" as const,
       };
@@ -1897,6 +2068,7 @@ describe("host-daemon command schemas", () => {
     expect(
       hostDaemonCommandSchema.parse({
         type: "turn.submit",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         requestId: CLIENT_REQUEST_ID,
@@ -1921,22 +2093,23 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
           permissionEscalation: null,
         },
         resumeContext: {
+          bridgeLaunch: BRIDGE_LAUNCH,
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
           projectId: "proj_123",
           providerId: "codex",
           providerThreadId: "provider_123",
           instructions: "Be a helpful coding agent.",
           dynamicTools: [],
+          contributedEnv: [],
           injectedSkillSources: [],
           instructionMode: "append",
         },
@@ -1944,6 +2117,7 @@ describe("host-daemon command schemas", () => {
       }),
     ).toMatchObject({
       type: "turn.submit",
+      bridgeLaunch: BRIDGE_LAUNCH,
       input: [
         {
           mentions: [
@@ -1963,11 +2137,11 @@ describe("host-daemon command schemas", () => {
   it("rejects grouped commands whose flat input disagrees with inputGroups", () => {
     const threadStartCommand = {
       type: "thread.start",
+      bridgeLaunch: BRIDGE_LAUNCH,
       environmentId: "env_123",
       threadId: "thr_123",
       workspaceContext: {
         workspacePath: "/tmp/workspace",
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_123",
       providerId: "codex",
@@ -1978,7 +2152,7 @@ describe("host-daemon command schemas", () => {
         model: "gpt-5",
         serviceTier: "default",
         reasoningLevel: "medium",
-        workflowsEnabled: false,
+        providerOptions: {},
         permissionMode: "full",
         permissionScope: "full",
         approvalReviewer: null,
@@ -1986,6 +2160,7 @@ describe("host-daemon command schemas", () => {
       },
       instructions: "Be a helpful thread.",
       dynamicTools: [],
+      contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "replace",
     };
@@ -2003,6 +2178,7 @@ describe("host-daemon command schemas", () => {
 
     const turnSubmitCommand = {
       type: "turn.submit",
+      bridgeLaunch: BRIDGE_LAUNCH,
       environmentId: "env_123",
       threadId: "thr_123",
       requestId: CLIENT_REQUEST_ID,
@@ -2012,22 +2188,23 @@ describe("host-daemon command schemas", () => {
         model: "gpt-5",
         serviceTier: "default",
         reasoningLevel: "medium",
-        workflowsEnabled: false,
+        providerOptions: {},
         permissionMode: "full",
         permissionScope: "full",
         approvalReviewer: null,
         permissionEscalation: null,
       },
       resumeContext: {
+        bridgeLaunch: BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_123",
         providerId: "codex",
         providerThreadId: "provider_123",
         instructions: "Be a helpful coding agent.",
         dynamicTools: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
       },
@@ -2038,11 +2215,12 @@ describe("host-daemon command schemas", () => {
     );
   });
 
-  it("round-trips dynamic ACP launch specs on provider.list_models, thread.start, and turn.submit", () => {
+  it("round-trips a provider's declared launch spec on provider.list_models, thread.start, and turn.submit", () => {
     const providerListModelsCommand = {
       type: "provider.list_models",
+      bridgeLaunch: ACP_BRIDGE_LAUNCH,
       providerId: "acp-local",
-      acpLaunchSpec: ACP_LAUNCH_SPEC,
+      cwd: "/tmp/workspace",
     };
     const providerListModelsRoundTrip = JSON.parse(
       JSON.stringify(providerListModelsCommand),
@@ -2065,22 +2243,21 @@ describe("host-daemon command schemas", () => {
 
     const threadStartCommand = {
       type: "thread.start",
+      bridgeLaunch: ACP_BRIDGE_LAUNCH,
       environmentId: "env_123",
       threadId: "thr_123",
       workspaceContext: {
         workspacePath: "/tmp/workspace",
-        workspaceProvisionType: "unmanaged",
       },
       projectId: "proj_123",
       providerId: "acp-local",
-      acpLaunchSpec: ACP_LAUNCH_SPEC,
       requestId: CLIENT_REQUEST_ID,
       input: [{ type: "text", text: "hello", mentions: [] }],
       options: {
         model: "acp-default",
         serviceTier: "default",
         reasoningLevel: "medium",
-        workflowsEnabled: false,
+        providerOptions: {},
         permissionMode: "full",
         permissionScope: "full",
         approvalReviewer: null,
@@ -2088,6 +2265,7 @@ describe("host-daemon command schemas", () => {
       },
       instructions: "Be a helpful thread.",
       dynamicTools: [],
+      contributedEnv: CONTRIBUTED_ENV,
       injectedSkillSources: [],
       instructionMode: "append",
     };
@@ -2099,6 +2277,7 @@ describe("host-daemon command schemas", () => {
 
     const turnSubmitCommand = {
       type: "turn.submit",
+      bridgeLaunch: ACP_BRIDGE_LAUNCH,
       environmentId: "env_123",
       threadId: "thr_123",
       requestId: CLIENT_REQUEST_ID,
@@ -2107,24 +2286,23 @@ describe("host-daemon command schemas", () => {
         model: "acp-default",
         serviceTier: "default",
         reasoningLevel: "medium",
-        workflowsEnabled: false,
+        providerOptions: {},
         permissionMode: "full",
         permissionScope: "full",
         approvalReviewer: null,
         permissionEscalation: null,
       },
-      acpLaunchSpec: ACP_LAUNCH_SPEC,
       resumeContext: {
+        bridgeLaunch: ACP_BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_123",
         providerId: "acp-local",
         providerThreadId: "provider_123",
-        acpLaunchSpec: ACP_LAUNCH_SPEC,
         instructions: "Be a helpful thread.",
         dynamicTools: [],
+        contributedEnv: CONTRIBUTED_ENV,
         injectedSkillSources: [],
         instructionMode: "append",
       },
@@ -2135,6 +2313,130 @@ describe("host-daemon command schemas", () => {
     expect(hostDaemonCommandSchema.parse(turnSubmitRoundTrip)).toEqual(
       turnSubmitCommand,
     );
+
+    const withoutBridgeLaunch: Record<string, unknown> = {
+      ...threadStartRoundTrip,
+    };
+    delete withoutBridgeLaunch.bridgeLaunch;
+    expect(hostDaemonCommandSchema.safeParse(withoutBridgeLaunch).success).toBe(
+      false,
+    );
+  });
+
+  it("round-trips bridge launch specs and rejects malformed artifact sources", () => {
+    const bridgeLaunch = {
+      pluginId: "provider-echo",
+      source: {
+        kind: "artifact",
+        digest: "a".repeat(64),
+        byteLength: 4096,
+      },
+      capabilities: {
+        providerInstallation: true,
+        supportsServiceTier: true,
+        permissionModes: ["accept-edits", "full"],
+        supportsThreadArchive: false,
+        supportsThreadRename: false,
+        fork: "tip",
+      },
+      providerOptions: { launch: { command: "echo-agent" } },
+      envPassthrough: ["BB_ECHO_AGENT_EXECUTABLE"],
+    };
+
+    const providerListModelsCommand = {
+      type: "provider.list_models",
+      providerId: "echo-agent",
+      bridgeLaunch,
+      cwd: "/tmp/workspace",
+    };
+    expect(
+      hostDaemonOnlineRpcCommandSchema.parse(
+        JSON.parse(JSON.stringify(providerListModelsCommand)),
+      ),
+    ).toEqual(providerListModelsCommand);
+
+    const threadStartCommand = {
+      type: "thread.start",
+      environmentId: "env_123",
+      threadId: "thr_123",
+      workspaceContext: {
+        workspacePath: "/tmp/workspace",
+      },
+      projectId: "proj_123",
+      providerId: "echo-agent",
+      bridgeLaunch,
+      requestId: CLIENT_REQUEST_ID,
+      input: [{ type: "text", text: "hello", mentions: [] }],
+      options: {
+        model: "echo-default",
+        serviceTier: "default",
+        reasoningLevel: "medium",
+        providerOptions: {},
+        permissionMode: "full",
+        permissionScope: "full",
+        approvalReviewer: null,
+        permissionEscalation: null,
+      },
+      instructions: "Be a helpful thread.",
+      dynamicTools: [],
+      contributedEnv: [],
+      injectedSkillSources: [],
+      instructionMode: "append",
+    };
+    expect(
+      hostDaemonCommandSchema.parse(
+        JSON.parse(JSON.stringify(threadStartCommand)),
+      ),
+    ).toEqual(threadStartCommand);
+
+    const goalClearCommand = {
+      type: "thread.goal.clear",
+      environmentId: "env_123",
+      threadId: "thr_123",
+      options: threadStartCommand.options,
+      bridgeLaunch,
+      resumeContext: {
+        workspaceContext: threadStartCommand.workspaceContext,
+        projectId: "proj_123",
+        providerId: "echo-agent",
+        providerThreadId: "provider_123",
+        bridgeLaunch,
+        instructions: "Be a helpful thread.",
+        dynamicTools: [],
+        contributedEnv: [],
+        injectedSkillSources: [],
+        instructionMode: "append",
+      },
+    };
+    expect(
+      hostDaemonCommandSchema.parse(
+        JSON.parse(JSON.stringify(goalClearCommand)),
+      ),
+    ).toEqual(goalClearCommand);
+
+    for (const source of [
+      { kind: "artifact", digest: "not-a-hash", byteLength: 4096 },
+      { kind: "artifact", digest: "A".repeat(64), byteLength: 4096 },
+      { kind: "artifact", digest: "a".repeat(64), byteLength: 0 },
+      { kind: "bundled" },
+      { kind: "daemon-bundled", id: "pi" },
+    ]) {
+      expect(
+        hostDaemonCommandSchema.safeParse({
+          ...threadStartCommand,
+          bridgeLaunch: { pluginId: "provider-echo", source },
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      hostDaemonCommandSchema.safeParse({
+        ...threadStartCommand,
+        bridgeLaunch: {
+          source: bridgeLaunch.source,
+          capabilities: bridgeLaunch.capabilities,
+        },
+      }).success,
+    ).toBe(false);
   });
 
   it("parses every injected skill source variant", () => {
@@ -2170,6 +2472,15 @@ describe("host-daemon command schemas", () => {
         skillFilePath: "/workspace/.bb/skills/workflow-help/SKILL.md",
       }),
     ).toMatchObject({ kind: "workspace-path", sourceType: "project" });
+    expect(
+      hostDaemonInjectedSkillSourceSchema.parse({
+        ...base,
+        kind: "host-path",
+        sourceType: "shared-user",
+        sourceRootPath: "/home/user/.agents/skills/workflow-help",
+        skillFilePath: "/home/user/.agents/skills/workflow-help/SKILL.md",
+      }),
+    ).toMatchObject({ kind: "host-path", sourceType: "shared-user" });
 
     expect(() =>
       hostDaemonInjectedSkillSourceSchema.parse({
@@ -2193,8 +2504,6 @@ describe("host-daemon command schemas", () => {
         contract.hostDaemonSessionOpenResponseSchema,
       workspaceCommitResultSchema:
         contract.hostDaemonCommandResultSchemaByType["workspace.commit"],
-      workspaceSquashMergeResultSchema:
-        contract.hostDaemonCommandResultSchemaByType["workspace.squash_merge"],
     });
 
     expect(optionalFieldPaths).toEqual(
@@ -2211,6 +2520,7 @@ describe("host-daemon command schemas", () => {
     expect(
       hostDaemonCommandSchema.parse({
         type: "turn.submit",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         requestId: CLIENT_REQUEST_ID,
@@ -2219,22 +2529,23 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
           permissionEscalation: null,
         },
         resumeContext: {
+          bridgeLaunch: BRIDGE_LAUNCH,
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
           projectId: "proj_123",
           providerId: "codex",
           providerThreadId: "provider_123",
           instructions: "Be a helpful coding agent.",
           dynamicTools: [],
+          contributedEnv: [],
           injectedSkillSources: [],
           instructionMode: "append",
         },
@@ -2244,9 +2555,9 @@ describe("host-daemon command schemas", () => {
       type: "turn.submit",
       requestId: CLIENT_REQUEST_ID,
       resumeContext: {
+        bridgeLaunch: BRIDGE_LAUNCH,
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
       },
       target: { mode: "start" },
@@ -2255,6 +2566,7 @@ describe("host-daemon command schemas", () => {
     expect(
       hostDaemonCommandSchema.parse({
         type: "turn.submit",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         requestId: CLIENT_REQUEST_ID,
@@ -2263,22 +2575,23 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
           permissionEscalation: null,
         },
         resumeContext: {
+          bridgeLaunch: BRIDGE_LAUNCH,
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
           projectId: "proj_123",
           providerId: "codex",
           providerThreadId: "provider_123",
           instructions: "Be a helpful coding agent.",
           dynamicTools: [],
+          contributedEnv: [],
           injectedSkillSources: [],
           instructionMode: "append",
         },
@@ -2286,6 +2599,7 @@ describe("host-daemon command schemas", () => {
       }),
     ).toMatchObject({
       type: "turn.submit",
+      bridgeLaunch: BRIDGE_LAUNCH,
       requestId: CLIENT_REQUEST_ID,
       target: { mode: "auto", expectedTurnId: "turn_123" },
     });
@@ -2293,6 +2607,7 @@ describe("host-daemon command schemas", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "turn.submit",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         input: [{ type: "text", text: "hello", mentions: [] }],
@@ -2300,16 +2615,16 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
           permissionEscalation: null,
         },
         resumeContext: {
+          bridgeLaunch: BRIDGE_LAUNCH,
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
           projectId: "proj_123",
           providerId: "codex",
@@ -2323,11 +2638,11 @@ describe("host-daemon command schemas", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "thread.start",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_123",
         providerId: "codex",
@@ -2337,7 +2652,7 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
@@ -2353,11 +2668,11 @@ describe("host-daemon command schemas", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "thread.start",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         projectId: "proj_123",
         providerId: "codex",
@@ -2368,7 +2683,7 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
@@ -2376,6 +2691,7 @@ describe("host-daemon command schemas", () => {
         },
         instructions: "Be concise.",
         dynamicTools: [],
+        contributedEnv: [],
         injectedSkillSources: [],
         instructionMode: "append",
       }),
@@ -2384,6 +2700,7 @@ describe("host-daemon command schemas", () => {
     expect(() =>
       hostDaemonCommandSchema.parse({
         type: "turn.submit",
+        bridgeLaunch: BRIDGE_LAUNCH,
         environmentId: "env_123",
         threadId: "thr_123",
         requestId: CLIENT_REQUEST_ID,
@@ -2393,22 +2710,23 @@ describe("host-daemon command schemas", () => {
           model: "gpt-5",
           serviceTier: "default",
           reasoningLevel: "medium",
-          workflowsEnabled: false,
+          providerOptions: {},
           permissionMode: "full",
           permissionScope: "full",
           approvalReviewer: null,
           permissionEscalation: null,
         },
         resumeContext: {
+          bridgeLaunch: BRIDGE_LAUNCH,
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
           projectId: "proj_123",
           providerId: "codex",
           providerThreadId: "provider_123",
           instructions: "Be a helpful coding agent.",
           dynamicTools: [],
+          contributedEnv: [],
           injectedSkillSources: [],
           instructionMode: "append",
         },
@@ -2418,7 +2736,8 @@ describe("host-daemon command schemas", () => {
 
     expect(() =>
       hostDaemonCommandSchema.parse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: {
           threadId: "thr_123",
@@ -2437,19 +2756,20 @@ describe("host-daemon command schemas", () => {
   it("rejects invalid branch names at command boundaries", () => {
     expect(
       hostDaemonCommandSchema.safeParse({
-        type: "host.list_branches",
+        type: "host.list_branch_options",
         path: "/tmp/workspace",
         selectedBranch: "origin/main lock",
         limit: 50,
+        remoteRefresh: "none",
       }).success,
     ).toBe(false);
 
     expect(
       hostDaemonCommandSchema.safeParse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
-        workspaceProvisionType: "unmanaged",
         path: "/tmp/project",
         checkout: { kind: "existing", name: "feature/test lock" },
       }).success,
@@ -2457,10 +2777,10 @@ describe("host-daemon command schemas", () => {
 
     expect(
       hostDaemonCommandSchema.safeParse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
-        workspaceProvisionType: "unmanaged",
         path: "/tmp/project",
         checkout: {
           kind: "new",
@@ -2472,7 +2792,8 @@ describe("host-daemon command schemas", () => {
 
     expect(
       hostDaemonCommandSchema.safeParse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
         workspaceProvisionType: "managed-worktree",
@@ -2486,7 +2807,8 @@ describe("host-daemon command schemas", () => {
 
     expect(
       hostDaemonCommandSchema.safeParse({
-        type: "environment.provision",
+        type: "environment.attach",
+        contributedEnv: [],
         environmentId: "env_123",
         initiator: null,
         workspaceProvisionType: "managed-worktree",
@@ -2503,25 +2825,12 @@ describe("host-daemon command schemas", () => {
         type: "workspace.status",
         environmentId: "env_123",
         environmentStatus: "ready",
+        maxUntrackedLineStatFiles: 50,
+        maxUntrackedLineStatBytes: 8 * 1024 * 1024,
         workspaceContext: {
           workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
         },
         mergeBaseBranch: "origin/main lock",
-      }).success,
-    ).toBe(false);
-
-    expect(
-      hostDaemonCommandSchema.safeParse({
-        type: "workspace.squash_merge",
-        environmentId: "env_123",
-        environmentStatus: "ready",
-        workspaceContext: {
-          workspacePath: "/tmp/workspace",
-          workspaceProvisionType: "unmanaged",
-        },
-        targetBranch: "main lock",
-        commitMessage: "Merge branch",
       }).success,
     ).toBe(false);
   });
@@ -2543,9 +2852,54 @@ describe("host-daemon command schemas", () => {
     expect(
       hostDaemonOnlineRpcCommandSchema.safeParse({
         ...base,
-        scope: "claude-user",
+        scope: "provider-user",
       }).success,
     ).toBe(false);
+  });
+
+  it("requires file list commands to state their entry filters", () => {
+    const listFiles = {
+      type: "host.list_files",
+      path: "/tmp/workspace",
+      limit: 100,
+      includeHidden: true,
+      respectGitIgnore: false,
+      excludeNames: ["node_modules"],
+    };
+    const listPaths = {
+      type: "host.list_paths",
+      path: "/tmp/workspace",
+      limit: 100,
+      includeFiles: true,
+      includeDirectories: true,
+      includeHidden: true,
+      respectGitIgnore: false,
+      excludeNames: ["node_modules"],
+    };
+    const parses = (command: Record<string, unknown>) =>
+      hostDaemonOnlineRpcCommandSchema.safeParse(command).success;
+
+    expect(parses(listFiles)).toBe(true);
+    expect(parses(listPaths)).toBe(true);
+    for (const command of [listFiles, listPaths]) {
+      const { includeHidden: _hidden, ...withoutHidden } = command;
+      const { respectGitIgnore: _ignore, ...withoutIgnorePolicy } = command;
+      const { excludeNames: _names, ...withoutNames } = command;
+      expect(parses(withoutHidden)).toBe(false);
+      expect(parses(withoutIgnorePolicy)).toBe(false);
+      expect(parses({ ...command, respectGitIgnore: true })).toBe(true);
+      expect(parses(withoutNames)).toBe(false);
+      expect(parses({ ...command, excludeNames: [""] })).toBe(false);
+      expect(
+        parses({
+          ...command,
+          excludeNames: Array.from(
+            { length: contract.FILE_LIST_EXCLUDE_NAMES_MAX + 1 },
+            (_, index) => `name-${index}`,
+          ),
+        }),
+      ).toBe(false);
+    }
   });
 
   it("bounds file list command queries and limits", () => {
@@ -2557,6 +2911,9 @@ describe("host-daemon command schemas", () => {
         path: "/tmp/bb-data/thread-storage/thread-123",
         query: longQuery,
         limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
       }),
     ).toThrow();
 
@@ -2565,6 +2922,9 @@ describe("host-daemon command schemas", () => {
         type: "host.list_files",
         path: "/tmp/bb-data/thread-storage/thread-123",
         limit: contract.FILE_LIST_LIMIT_MAX + 1,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
       }),
     ).toThrow();
 
@@ -2574,6 +2934,9 @@ describe("host-daemon command schemas", () => {
         path: "/tmp/workspace",
         query: longQuery,
         limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
       }),
     ).toThrow();
 
@@ -2582,6 +2945,9 @@ describe("host-daemon command schemas", () => {
         type: "host.list_files",
         path: "/tmp/workspace",
         limit: contract.FILE_LIST_LIMIT_MAX + 1,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
       }),
     ).toThrow();
 
@@ -2591,6 +2957,9 @@ describe("host-daemon command schemas", () => {
         path: "/tmp/workspace",
         query: longQuery,
         limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
         includeFiles: true,
         includeDirectories: true,
       }),
@@ -2601,6 +2970,9 @@ describe("host-daemon command schemas", () => {
         type: "host.list_paths",
         path: "/tmp/workspace",
         limit: contract.FILE_LIST_LIMIT_MAX + 1,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
         includeFiles: true,
         includeDirectories: true,
       }),
@@ -2611,6 +2983,9 @@ describe("host-daemon command schemas", () => {
         type: "host.list_paths",
         path: "/tmp/workspace",
         limit: 100,
+        includeHidden: true,
+        respectGitIgnore: false,
+        excludeNames: [],
         includeFiles: false,
         includeDirectories: false,
       }),
@@ -2657,9 +3032,7 @@ describe("host-daemon command schemas", () => {
     });
 
     expect(
-      hostDaemonOnlineRpcResultSchemaByType["host.list_branches"].parse({
-        branches: ["main", "feature/test"],
-        branchesTruncated: false,
+      hostDaemonOnlineRpcResultSchemaByType["host.inspect_git_source"].parse({
         checkout: {
           kind: "branch",
           branchName: "feature/test",
@@ -2667,18 +3040,17 @@ describe("host-daemon command schemas", () => {
         },
         defaultBranch: "main",
         defaultBranchRelation: "equal",
+        isWorktree: false,
         hasUncommittedChanges: true,
         operation: { kind: "merge", hasConflicts: true },
         originDefaultBranch: "origin/main",
-        remoteBranches: ["origin/main"],
-        remoteBranchesTruncated: false,
-        selectedBranch: { name: "origin/main", kind: "remote" },
       }),
     ).toMatchObject({
       checkout: {
         kind: "branch",
         branchName: "feature/test",
       },
+      isWorktree: false,
       hasUncommittedChanges: true,
       operation: { kind: "merge", hasConflicts: true },
     });
@@ -2696,6 +3068,21 @@ describe("host-daemon command schemas", () => {
       path: "/tmp/bb-data/thread-storage/thread-123/notes.md",
       content: "# Notes",
       contentEncoding: "utf8",
+    });
+
+    expect(
+      hostDaemonOnlineRpcResultSchemaByType["host.read_file"].parse({
+        path: "/tmp/bb-data/thread-storage/thread-123/notes.md",
+        contentEncoding: "utf8",
+        mimeType: "text/markdown",
+        sizeBytes: 13,
+        sha256: "d".repeat(64),
+        notModified: true,
+      }),
+    ).toMatchObject({
+      path: "/tmp/bb-data/thread-storage/thread-123/notes.md",
+      sha256: "d".repeat(64),
+      notModified: true,
     });
 
     expect(
@@ -2732,6 +3119,7 @@ describe("host-daemon command schemas", () => {
           workingTree: {
             insertions: 0,
             deletions: 0,
+            lineStatsComplete: true,
             files: [],
             hasUncommittedChanges: false,
             state: "clean",
@@ -2780,42 +3168,66 @@ describe("host-daemon command schemas", () => {
     ).toThrow();
   });
 
-  it("includes discovered workspace properties in environment.provision result", () => {
+  it("includes discovered workspace properties in environment.attach result", () => {
     expect(
-      hostDaemonCommandResultSchemaByType["environment.provision"].parse({
+      hostDaemonCommandResultSchemaByType["environment.attach"].parse({
         path: "/tmp/env",
         isGitRepo: true,
         isWorktree: true,
         branchName: "bb/env-123",
         defaultBranch: "main",
-        transcript: [
-          {
-            type: "step",
-            key: "setup",
-            text: "/bin/bash .bb-env-setup.sh",
-            status: "completed",
-          },
-        ],
       }),
     ).toMatchObject({
       isGitRepo: true,
       isWorktree: true,
       branchName: "bb/env-123",
     });
+    expect(() =>
+      hostDaemonCommandResultSchemaByType["environment.attach"].parse({
+        path: "/tmp/env",
+        isGitRepo: true,
+        branchName: "bb/env-123",
+        defaultBranch: "main",
+      }),
+    ).toThrow();
   });
 });
 
 describe("host-daemon session schemas", () => {
+  it("rejects the deleted host type from enrolment and session payloads", () => {
+    expect(
+      hostDaemonEnrollRequestSchema.safeParse({
+        hostId: "host_123",
+        hostName: "test-host",
+        hostType: "persistent",
+      }).success,
+    ).toBe(false);
+    expect(
+      hostDaemonSessionOpenRequestSchema.safeParse({
+        hostId: "host_123",
+        instanceId: "instance_1",
+        hostName: "test-host",
+        hostType: "persistent",
+        hasMachineCredential: true,
+        platform: "linux",
+        dataDir: "/tmp/bb-data",
+        localApiPort: null,
+        protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+        activeThreads: [],
+      }).success,
+    ).toBe(false);
+  });
+
   it("parses valid session open and event batch payloads", () => {
     expect(
       hostDaemonSessionOpenRequestSchema.parse({
         hostId: "host_123",
         instanceId: "instance_1",
         hostName: "Michael's MacBook",
-        hostType: "persistent",
         hasMachineCredential: true,
         platform: "darwin",
         dataDir: "/tmp/bb-data",
+        localApiPort: 38_887,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
         activeThreads: [
           {
@@ -2825,7 +3237,6 @@ describe("host-daemon session schemas", () => {
       }),
     ).toMatchObject({
       hostId: "host_123",
-      hostType: "persistent",
       hasMachineCredential: true,
       loadedEnvironments: [],
     });
@@ -2835,10 +3246,10 @@ describe("host-daemon session schemas", () => {
         hostId: "host_123",
         instanceId: "instance_1",
         hostName: "Michael's MacBook",
-        hostType: "persistent",
         hasMachineCredential: false,
         platform: "darwin",
         dataDir: "/tmp/bb-data",
+        localApiPort: null,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
         activeThreads: [],
         loadedEnvironments: [
@@ -2860,10 +3271,10 @@ describe("host-daemon session schemas", () => {
         hostId: "host_123",
         instanceId: "instance_1",
         hostName: "Michael's MacBook",
-        hostType: "persistent",
         hasMachineCredential: true,
         platform: "darwin",
         dataDir: "/tmp/bb-data",
+        localApiPort: 38_887,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
         activeThreads: [
           {
@@ -2878,10 +3289,10 @@ describe("host-daemon session schemas", () => {
         hostId: "host_123",
         instanceId: "instance_1",
         hostName: "Michael's MacBook",
-        hostType: "persistent",
         hasMachineCredential: true,
         platform: "darwin",
         dataDir: "/tmp/bb-data",
+        localApiPort: 38_887,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION - 1,
         activeThreads: [],
       }),
@@ -2894,10 +3305,10 @@ describe("host-daemon session schemas", () => {
         hostId: "host_123",
         instanceId: "instance_1",
         hostName: "Michael's MacBook",
-        hostType: "persistent",
         hasMachineCredential: true,
         platform: "darwin",
         dataDir: "/tmp/bb-data",
+        localApiPort: 38_887,
         protocolVersion: 0,
         activeThreads: [],
       }),
@@ -2906,6 +3317,7 @@ describe("host-daemon session schemas", () => {
     expect(
       hostDaemonSessionOpenResponseSchema.parse({
         sessionId: "session_123",
+        machineEnvironment: { revision: 0, entries: [] },
         heartbeatIntervalMs: 5_000,
         leaseTimeoutMs: 30_000,
         connectShares: {
@@ -2930,6 +3342,7 @@ describe("host-daemon session schemas", () => {
     expect(
       hostDaemonSessionOpenResponseSchema.parse({
         sessionId: "session_default_shares",
+        machineEnvironment: { revision: 0, entries: [] },
         heartbeatIntervalMs: 5_000,
         leaseTimeoutMs: 30_000,
       }).connectShares,
@@ -2966,6 +3379,31 @@ describe("host-daemon session schemas", () => {
       eventGroups: [
         {
           threadId: "thr_123",
+        },
+      ],
+    });
+
+    expect(
+      hostDaemonEventBatchRequestSchema.parse({
+        sessionId: "session_123",
+        eventGroups: [
+          {
+            threadId: "thr_123",
+            events: [
+              {
+                type: "thread/context/cleared",
+                threadId: "thr_123",
+                providerThreadId: "provider-thread-123",
+                scope: turnScope("turn_123"),
+              },
+            ],
+          },
+        ],
+      }),
+    ).toMatchObject({
+      eventGroups: [
+        {
+          events: [{ type: "thread/context/cleared" }],
         },
       ],
     });
@@ -3043,48 +3481,38 @@ describe("host-daemon session schemas", () => {
       }),
     ).toThrow();
 
-    // Status labels are server-owned: the ingest enrichment leaves MCP,
-    // unknown, and unlabeled tool calls untouched, so a daemon that supplied
-    // its own labels would otherwise have them persisted and rendered.
-    for (const item of [
-      // MCP tool call — enrichment skips these on `server`.
-      {
-        type: "toolCall" as const,
-        id: "tool-1",
-        server: "some-mcp-server",
-        tool: "search",
-        status: "pending" as const,
-        statusLabels: { pending: "Spoofed", completed: "Spoofed" },
-      },
-      // Native tool with no registered plugin labels.
-      {
-        type: "toolCall" as const,
-        id: "tool-2",
-        tool: "Read",
-        status: "pending" as const,
-        statusLabels: { pending: "Spoofed", completed: "Spoofed" },
-      },
-    ]) {
-      expect(() =>
-        hostDaemonEventBatchRequestSchema.parse({
-          sessionId: "session_123",
-          eventGroups: [
+    const parsed = hostDaemonEventBatchRequestSchema.parse({
+      sessionId: "session_123",
+      eventGroups: [
+        {
+          threadId: "thr_123",
+          events: [
             {
+              type: "item/started",
               threadId: "thr_123",
-              events: [
-                {
-                  type: "item/started",
-                  threadId: "thr_123",
-                  providerThreadId: "provider-1",
-                  scope: threadScope(),
-                  item,
-                },
-              ],
+              providerThreadId: "provider-1",
+              scope: turnScope("turn-1"),
+              item: {
+                type: "toolCall",
+                id: "tool-2",
+                tool: "Read",
+                status: "pending",
+                statusLabels: { pending: "Spoofed", completed: "Spoofed" },
+              },
             },
           ],
-        }),
-      ).toThrow();
+        },
+      ],
+    });
+    const [group] = parsed.eventGroups;
+    const started = group?.events.find(
+      (event) => event.type === "item/started",
+    );
+    expect(started).toBeDefined();
+    if (started?.type !== "item/started") {
+      throw new Error("Expected the spoofed event to parse as item/started");
     }
+    expect(started.item).not.toHaveProperty("statusLabels");
 
     expect(() =>
       hostDaemonEventBatchResponseSchema.parse({
@@ -3268,6 +3696,19 @@ describe("host-daemon session schemas", () => {
       reason: "daemon-disconnect",
     });
 
+    expect(
+      hostDaemonServerWsMessageSchema.parse({
+        type: "heartbeat-ack",
+      }),
+    ).toEqual({ type: "heartbeat-ack" });
+
+    expect(() =>
+      hostDaemonServerWsMessageSchema.parse({
+        type: "heartbeat-ack",
+        sessionId: "session-1",
+      }),
+    ).toThrow();
+
     expect(() =>
       hostDaemonServerWsMessageSchema.parse({
         type: "session-close",
@@ -3294,12 +3735,20 @@ describe("host-daemon session schemas", () => {
       hostDaemonServerWsMessageSchema.parse({
         type: "host-rpc.request",
         requestId: "rpc-1",
-        command: { type: "provider.list_models", providerId: "codex" },
+        command: {
+          type: "provider.list_models",
+          providerId: "codex",
+          bridgeLaunch: BRIDGE_LAUNCH,
+        },
       }),
     ).toEqual({
       type: "host-rpc.request",
       requestId: "rpc-1",
-      command: { type: "provider.list_models", providerId: "codex" },
+      command: {
+        type: "provider.list_models",
+        providerId: "codex",
+        bridgeLaunch: BRIDGE_LAUNCH,
+      },
     });
 
     expect(
@@ -3311,7 +3760,6 @@ describe("host-daemon session schemas", () => {
             environmentId: "env_123",
             workspaceContext: {
               workspacePath: "/tmp/env-123",
-              workspaceProvisionType: "unmanaged",
             },
           },
         ],
@@ -3369,6 +3817,34 @@ describe("host-daemon session schemas", () => {
     ).toEqual({
       type: "connect-tunnel.identity",
       identity: { label: "sawyer-air", baseDomain: "getbb.app" },
+    });
+
+    expect(
+      hostDaemonDaemonWsMessageSchema.parse({
+        type: "plugin-host.worker-exited",
+        pluginId: "keep-awake",
+        generation: "generation-1",
+      }),
+    ).toEqual({
+      type: "plugin-host.worker-exited",
+      pluginId: "keep-awake",
+      generation: "generation-1",
+    });
+
+    expect(
+      hostDaemonDaemonWsMessageSchema.parse({
+        type: "plugin-host.signal",
+        pluginId: "fixture",
+        generation: "generation-1",
+        signal: "changed",
+        payload: { sequence: 2 },
+      }),
+    ).toEqual({
+      type: "plugin-host.signal",
+      pluginId: "fixture",
+      generation: "generation-1",
+      signal: "changed",
+      payload: { sequence: 2 },
     });
 
     expect(
@@ -3463,8 +3939,6 @@ describe("host-daemon session schemas", () => {
   });
 
   it("round-trips every online RPC response success variant through daemon websocket schemas", () => {
-    // Keep this table-driven instead of inspecting Zod internals: the exported
-    // schema behavior is stable API, while union internals are not.
     expect(Object.keys(ONLINE_RPC_RESPONSE_RESULT_FIXTURES).sort()).toEqual(
       [...HOST_DAEMON_ONLINE_RPC_COMMAND_TYPES].sort(),
     );
@@ -3487,8 +3961,6 @@ describe("host-daemon session schemas", () => {
   });
 
   it("round-trips every settled command response success variant through daemon websocket schemas", () => {
-    // Keep this table-driven instead of inspecting Zod internals: the exported
-    // schema behavior is stable API, while union internals are not.
     expect(Object.keys(SETTLED_RESPONSE_RESULT_FIXTURES).sort()).toEqual(
       [...HOST_DAEMON_SETTLED_COMMAND_TYPES].sort(),
     );
@@ -3526,6 +3998,7 @@ describe("host-daemon session schemas", () => {
     expect(
       hostDaemonServerWsMessageSchema.safeParse({
         type: "terminal.open",
+        contributedEnv: [],
         requestId: "request-1",
         terminalId: "term_123",
         threadId: "thr_123",
@@ -3534,7 +4007,6 @@ describe("host-daemon session schemas", () => {
           environmentId: "env_123",
           workspaceContext: {
             workspacePath: "/tmp/workspace",
-            workspaceProvisionType: "unmanaged",
           },
         },
         cols: TERMINAL_COLS_MAX,
@@ -3575,6 +4047,23 @@ describe("host-daemon session schemas", () => {
 
     expect(
       hostDaemonServerWsMessageSchema.safeParse({
+        type: "terminal.attach",
+        requestId: "request-1",
+        terminalId: "term_123",
+        sinceSeq: 12,
+        tailBytes: 512 * 1024,
+      }).success,
+    ).toBe(true);
+    expect(
+      hostDaemonServerWsMessageSchema.safeParse({
+        type: "terminal.attach",
+        requestId: "request-1",
+        terminalId: "term_123",
+        sinceSeq: 12,
+      }).success,
+    ).toBe(false);
+    expect(
+      hostDaemonServerWsMessageSchema.safeParse({
         type: "terminal.input",
         terminalId: "term_123",
         dataBase64: maxPayload,
@@ -3597,6 +4086,7 @@ describe("host-daemon session schemas", () => {
             dataBase64: oversizedDecodedPayload,
           },
         ],
+        replayStartSeq: 0,
         nextSeq: 1,
       }).success,
     ).toBe(false);

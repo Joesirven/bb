@@ -2,37 +2,10 @@ import { z } from "zod";
 import {
   environmentStatusSchema,
   hostStatusSchema,
+  pluginIdSchema,
   threadStatusSchema,
 } from "@bb/domain";
 
-/** Closed set of well-known error codes emitted by server-side logic.
- *  The base public ApiError envelope keeps `code` open as a string so routes
- *  can return additional route-specific values without widening this enum. */
-export const domainErrorCodeSchema = z.enum([
-  "invalid_request",
-  "invalid_manifest",
-  "awaiting_user_interaction",
-  "thread_not_found",
-  "project_not_found",
-  "thread_archived",
-  "inactive_session",
-  "provider_unavailable",
-  "provider_timeout",
-  "provider_rpc_error",
-  "unsupported_operation",
-  "no_active_turn",
-  "internal_error",
-  "environment_not_ready",
-  "thread_not_writable",
-  "thread_environment_unavailable",
-  "host_unavailable",
-  "project_unavailable",
-  "parent_thread_invalid",
-]);
-
-/** Base public error envelope shared by server routes. Route-specific schemas
- *  may extend this with typed fields such as structured `details` while
- *  preserving the common top-level `code` / `message` / `retryable` shape. */
 export const apiErrorSchema = z.object({
   code: z.string().min(1),
   message: z.string(),
@@ -75,7 +48,6 @@ export type ThreadNotWritableErrorDetails = z.infer<
 export const threadEnvironmentUnavailableReasonSchema = z.enum([
   "never_attached",
   "destroyed",
-  "destroying",
   "provisioning",
   "errored",
 ]);
@@ -121,7 +93,6 @@ export const parentThreadInvalidReasonSchema = z.enum([
   "not_found",
   "archived",
   "deleted",
-  "wrong_project",
   "self",
   "cycle",
   "too_deep",
@@ -142,6 +113,13 @@ export const parentThreadInvalidErrorDetailsSchema = z.object({
 export type ParentThreadInvalidErrorDetails = z.infer<
   typeof parentThreadInvalidErrorDetailsSchema
 >;
+
+/** Which plugin's `message.dispatch` hook ended the dispatch. Shared by the
+ *  hook's `reject` decision (409) and its fail-closed failure (502): both name
+ *  the same plugin, so the client can attribute either one without guessing. */
+export const dispatchHookErrorDetailsSchema = z.object({
+  pluginId: pluginIdSchema,
+});
 
 export const environmentNotReadyApiErrorSchema = apiErrorSchema.extend({
   code: z.literal("environment_not_ready"),
@@ -175,6 +153,16 @@ export const parentThreadInvalidApiErrorSchema = apiErrorSchema.extend({
   details: parentThreadInvalidErrorDetailsSchema,
 });
 
+export const dispatchRejectedApiErrorSchema = apiErrorSchema.extend({
+  code: z.literal("dispatch_rejected"),
+  details: dispatchHookErrorDetailsSchema,
+});
+
+export const dispatchHookFailedApiErrorSchema = apiErrorSchema.extend({
+  code: z.literal("dispatch_hook_failed"),
+  details: dispatchHookErrorDetailsSchema,
+});
+
 export const lifecycleApiErrorSchema = z.discriminatedUnion("code", [
   environmentNotReadyApiErrorSchema,
   threadNotWritableApiErrorSchema,
@@ -182,5 +170,7 @@ export const lifecycleApiErrorSchema = z.discriminatedUnion("code", [
   hostUnavailableApiErrorSchema,
   projectUnavailableApiErrorSchema,
   parentThreadInvalidApiErrorSchema,
+  dispatchRejectedApiErrorSchema,
+  dispatchHookFailedApiErrorSchema,
 ]);
 export type LifecycleApiError = z.infer<typeof lifecycleApiErrorSchema>;

@@ -11,19 +11,13 @@ import {
   gitHostPullRequestSchema,
 } from "@bb/domain";
 import { sanitizeInheritedChildProcessEnv } from "@bb/process-utils";
-import { WorkspaceError } from "./git.js";
+import { runGit, type GitCommandResult, WorkspaceError } from "./git.js";
 
 const execFileAsync = promisify(execFile);
 
-/** `gh` is a network round-trip; cap it so it never blocks a status poll. */
 const GH_PR_VIEW_TIMEOUT_MS = 10_000;
+const GIT_UPSTREAM_LOOKUP_TIMEOUT_MS = 10_000;
 
-/**
- * Explicit stdout cap rather than Node's 1 MB execFile default. The selected
- * field set is tiny (a few hundred bytes) so this is never reached today, but
- * stating the bound keeps it intentional and matches the package's git buffer
- * if the field list ever grows.
- */
 const GH_PR_VIEW_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const GH_PR_ACTION_TIMEOUT_MS = 60_000;
 const GH_PR_ACTION_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -44,21 +38,25 @@ const GH_PR_VIEW_JSON_FIELDS = [
   "mergeable",
 ].join(",");
 
-interface GetPullRequestForBranchArgs {
-  cwd: string;
-  branch: string;
+export interface GitHostCliOptions {
+  shellPath?: string;
 }
 
-export type GitHostPullRequestMergeMethod = "merge" | "squash" | "rebase";
+interface GetPullRequestForCurrentBranchArgs extends GitHostCliOptions {
+  cwd: string;
+  localBranch: string;
+}
+
+type GitHostPullRequestMergeMethod = "merge" | "squash" | "rebase";
 
 export type GitHostPullRequestAction =
   | { operation: "ready" }
   | { operation: "draft" }
   | { operation: "merge"; method: GitHostPullRequestMergeMethod };
 
-interface RunPullRequestActionForBranchArgs {
+interface RunPullRequestActionForCurrentBranchArgs extends GitHostCliOptions {
   cwd: string;
-  branch: string;
+  localBranch: string;
   action: GitHostPullRequestAction;
 }
 
@@ -212,6 +210,14 @@ function getNullableUrl(object: JsonObject, key: string): string | null {
   }
 }
 
+function getNullableDateTime(object: JsonObject, key: string): string | null {
+  const value = getString(object, key);
+  if (!value || Number.isNaN(Date.parse(value))) {
+    return null;
+  }
+  return value;
+}
+
 function normalizeCheckName(object: JsonObject): string {
   const explicitName = getString(object, "name");
   if (explicitName && explicitName.trim()) return explicitName.trim();
@@ -241,6 +247,9 @@ function normalizeChecks(value: unknown): GitHostPullRequestCheck[] {
       url:
         getNullableUrl(object, "detailsUrl") ??
         getNullableUrl(object, "targetUrl"),
+      startedAt:
+        getNullableDateTime(object, "startedAt") ??
+        getNullableDateTime(object, "createdAt"),
     });
   }
   return checks;
@@ -289,15 +298,16 @@ function getMergeMethodFlag(method: GitHostPullRequestMergeMethod): string {
 
 function buildPullRequestActionArgs(
   action: GitHostPullRequestAction,
-  branch: string,
+  selector: string | null,
 ): string[] {
+  const target = selector ? [selector] : [];
   switch (action.operation) {
     case "ready":
-      return ["pr", "ready", "--", branch];
+      return ["pr", "ready", ...target];
     case "draft":
-      return ["pr", "ready", "--undo", "--", branch];
+      return ["pr", "ready", ...target, "--undo"];
     case "merge":
-      return ["pr", "merge", getMergeMethodFlag(action.method), "--", branch];
+      return ["pr", "merge", ...target, getMergeMethodFlag(action.method)];
   }
 }
 
@@ -334,12 +344,6 @@ function createGitHostCommandFailedError(
   );
 }
 
-/**
- * Parse the stdout of `gh pr view --json <fields>` into a validated
- * {@link GitHostPullRequest}. Returns `null` for any output that is not a
- * well-formed PR object (empty, non-JSON, missing/extra fields, unexpected
- * state) so callers never have to special-case malformed `gh` output.
- */
 export function parseGitHostPullRequest(
   stdout: string,
 ): GitHostPullRequest | null {
@@ -356,25 +360,48 @@ export function parseGitHostPullRequest(
   return normalizeGitHubPullRequestView(json);
 }
 
-/**
- * Structured result of a pull-request detection attempt. "none" is a real
- * answer (`gh` ran and reported no PR for the branch); "unavailable" means the
- * lookup could not produce an answer (gh missing, not authenticated, timeout,
- * unparseable output), so callers must not treat it as "no PR exists".
- */
 export type GitHostPullRequestLookup =
   | { outcome: "found"; pullRequest: GitHostPullRequest }
   | { outcome: "none" }
   | { outcome: "unavailable"; message: string };
 
-/** `gh pr view` stderr for a branch that genuinely has no pull request. */
 const GH_NO_PULL_REQUEST_PATTERN = /no pull requests found for branch/iu;
 
-/**
- * Classify a failed `gh pr view` invocation. Only the "no pull requests
- * found" answer is genuine absence; everything else (gh missing, auth
- * failure, no remote, timeout, crash) means the lookup itself failed.
- */
+type PullRequestTargetLookup =
+  | { outcome: "current-branch" }
+  | { outcome: "upstream-branch"; selector: string }
+  | Extract<GitHostPullRequestLookup, { outcome: "unavailable" }>;
+
+interface GitRemoteRepository {
+  host: string;
+  owner: string;
+}
+
+function ghCommandUnavailable(
+  ghArgs: string[],
+  error: unknown,
+): Extract<GitHostPullRequestLookup, { outcome: "unavailable" }> {
+  const execError = getExecFileException(error);
+  if (execError?.code === "ENOENT") {
+    return { outcome: "unavailable", message: "GitHub CLI is not available" };
+  }
+  if (execError?.killed) {
+    return {
+      outcome: "unavailable",
+      message: `gh ${ghArgs.slice(0, 2).join(" ")} timed out after ${GH_PR_VIEW_TIMEOUT_MS}ms`,
+    };
+  }
+  const detail =
+    trimGhOutput(execError?.stderr) ||
+    trimGhOutput(execError?.stdout) ||
+    (error instanceof Error ? error.message : "");
+  const command = `gh ${ghArgs.slice(0, 2).join(" ")}`;
+  return {
+    outcome: "unavailable",
+    message: detail ? `${command} failed: ${detail}` : `${command} failed`,
+  };
+}
+
 function classifyPullRequestViewError(
   error: unknown,
 ): Extract<GitHostPullRequestLookup, { outcome: "none" | "unavailable" }> {
@@ -382,52 +409,196 @@ function classifyPullRequestViewError(
   if (GH_NO_PULL_REQUEST_PATTERN.test(trimGhOutput(execError?.stderr))) {
     return { outcome: "none" };
   }
-  if (execError?.code === "ENOENT") {
-    return { outcome: "unavailable", message: "GitHub CLI is not available" };
-  }
-  if (execError?.killed) {
-    return {
-      outcome: "unavailable",
-      message: `gh pr view timed out after ${GH_PR_VIEW_TIMEOUT_MS}ms`,
-    };
-  }
-  const detail =
-    trimGhOutput(execError?.stderr) ||
-    trimGhOutput(execError?.stdout) ||
-    (error instanceof Error ? error.message : "");
+  return ghCommandUnavailable(["pr", "view"], error);
+}
+
+function gitUpstreamLookupUnavailable(
+  message: string,
+  detail: string,
+): Extract<GitHostPullRequestLookup, { outcome: "unavailable" }> {
   return {
     outcome: "unavailable",
-    message: detail ? `gh pr view failed: ${detail}` : "gh pr view failed",
+    message: detail ? `${message}: ${detail}` : message,
   };
 }
 
-/**
- * Detect the open/most-relevant GitHub pull request for `branch` by shelling
- * out to the host `gh` CLI in `cwd`. Never throws: a branch with no PR is
- * `outcome: "none"`, while every lookup failure (`gh` not installed, not
- * authenticated, no GitHub remote, a timeout, unparseable output) is
- * `outcome: "unavailable"` so callers can distinguish "no PR" from "could not
- * check". The inherited environment preserves `PATH`/`HOME`/token vars so
- * `gh` auth resolves the same way it would in the user's shell.
- */
-export async function getPullRequestForBranch(
-  args: GetPullRequestForBranchArgs,
-): Promise<GitHostPullRequestLookup> {
-  let stdout: string;
+function escapeGitConfigRegexp(value: string): string {
+  return value.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&");
+}
+
+function parseNullTerminatedGitConfig(stdout: string): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const record of stdout.split("\0")) {
+    const separator = record.indexOf("\n");
+    if (separator <= 0) continue;
+    const key = record.slice(0, separator);
+    if (!values.has(key)) {
+      values.set(key, record.slice(separator + 1));
+    }
+  }
+  return values;
+}
+
+const GIT_REMOTE_OWNER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9-]*$/u;
+const GIT_REMOTE_REPOSITORY_PATTERN = /^[a-zA-Z0-9._-]+$/u;
+
+function parseGitRemoteRepository(
+  remoteUrl: string,
+): GitRemoteRepository | null {
+  const trimmed = remoteUrl.trim();
+  let host: string;
+  let repositoryPath: string;
+
+  if (trimmed.includes("://")) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      return null;
+    }
+    if (!["git:", "http:", "https:", "ssh:"].includes(url.protocol)) {
+      return null;
+    }
+    host = url.hostname;
+    repositoryPath = url.pathname;
+  } else {
+    const scpStyle = /^(?:[^@/:\s]+@)?([^/:\s]+):(.+)$/u.exec(trimmed);
+    if (!scpStyle?.[1] || !scpStyle[2]) {
+      return null;
+    }
+    host = scpStyle[1];
+    repositoryPath = scpStyle[2];
+  }
+
+  const pathSegments = repositoryPath
+    .replace(/^\/+|\/+$/gu, "")
+    .replace(/\.git$/u, "")
+    .split("/");
+  const owner = pathSegments[0] ?? "";
+  const repository = pathSegments[1] ?? "";
+  if (
+    !host ||
+    pathSegments.length !== 2 ||
+    !GIT_REMOTE_OWNER_PATTERN.test(owner) ||
+    !GIT_REMOTE_REPOSITORY_PATTERN.test(repository) ||
+    repository === "." ||
+    repository === ".."
+  ) {
+    return null;
+  }
+  return { host: host.toLowerCase(), owner };
+}
+
+async function getPullRequestTarget(
+  args: GetPullRequestForCurrentBranchArgs,
+): Promise<PullRequestTargetLookup> {
+  const branchConfigPrefix = `branch.${args.localBranch}`;
+  const escapedBranch = escapeGitConfigRegexp(args.localBranch);
+  let configResult: GitCommandResult;
   try {
-    ({ stdout } = await execFileAsync(
-      "gh",
-      // `--` ends option parsing so `branch` is always taken as the positional
-      // target, never mistaken for a flag.
-      ["pr", "view", "--json", GH_PR_VIEW_JSON_FIELDS, "--", args.branch],
+    configResult = await runGit(
+      [
+        "config",
+        "--null",
+        "--get-regexp",
+        `^(branch\\.${escapedBranch}\\.(remote|merge)|remote\\..*\\.url)$`,
+      ],
       {
         cwd: args.cwd,
-        encoding: "utf8",
-        env: sanitizeInheritedChildProcessEnv({ env: process.env }),
-        timeout: GH_PR_VIEW_TIMEOUT_MS,
-        maxBuffer: GH_PR_VIEW_MAX_BUFFER_BYTES,
+        ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
+        allowFailure: true,
+        timeoutMs: GIT_UPSTREAM_LOOKUP_TIMEOUT_MS,
       },
-    ));
+    );
+  } catch (error) {
+    return gitUpstreamLookupUnavailable(
+      "Could not inspect the current branch's configured upstream",
+      error instanceof Error ? error.message : "",
+    );
+  }
+  if (configResult.exitCode !== 0 && configResult.exitCode !== 1) {
+    return gitUpstreamLookupUnavailable(
+      "Could not inspect the current branch's configured upstream",
+      configResult.stderr.trim(),
+    );
+  }
+
+  const config = parseNullTerminatedGitConfig(configResult.stdout);
+  const remote = config.get(`${branchConfigPrefix}.remote`) ?? "";
+  const remoteRef = config.get(`${branchConfigPrefix}.merge`) ?? "";
+  const remoteBranchPrefix = "refs/heads/";
+  if (!remote || remote === "." || !remoteRef.startsWith(remoteBranchPrefix)) {
+    return { outcome: "current-branch" };
+  }
+
+  const upstreamBranch = remoteRef.slice(remoteBranchPrefix.length);
+  if (!upstreamBranch || upstreamBranch === args.localBranch) {
+    return { outcome: "current-branch" };
+  }
+
+  if (remote === "origin") {
+    return { outcome: "current-branch" };
+  }
+
+  const originRepository = parseGitRemoteRepository(
+    config.get("remote.origin.url") ?? "",
+  );
+  const upstreamRepository = parseGitRemoteRepository(
+    config.get(`remote.${remote}.url`) ?? "",
+  );
+  if (!originRepository || !upstreamRepository) {
+    return gitUpstreamLookupUnavailable(
+      "Could not safely resolve the configured upstream repository",
+      "origin and upstream must use supported GitHub remote URLs",
+    );
+  }
+  if (originRepository.host !== upstreamRepository.host) {
+    return {
+      outcome: "unavailable",
+      message:
+        "Configured upstream remote host does not match the origin GitHub host",
+    };
+  }
+
+  if (
+    originRepository.owner.toLowerCase() ===
+    upstreamRepository.owner.toLowerCase()
+  ) {
+    return { outcome: "current-branch" };
+  }
+
+  return {
+    outcome: "upstream-branch",
+    selector: `${upstreamRepository.owner}:${upstreamBranch}`,
+  };
+}
+
+export async function getPullRequestForCurrentBranch(
+  args: GetPullRequestForCurrentBranchArgs,
+): Promise<GitHostPullRequestLookup> {
+  const target = await getPullRequestTarget(args);
+  if (target.outcome === "unavailable") {
+    return target;
+  }
+  const ghArgs = [
+    "pr",
+    "view",
+    ...(target.outcome === "upstream-branch" ? [target.selector] : []),
+    "--json",
+    GH_PR_VIEW_JSON_FIELDS,
+  ];
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync("gh", ghArgs, {
+      cwd: args.cwd,
+      encoding: "utf8",
+      env: sanitizeInheritedChildProcessEnv({
+        env: process.env,
+        ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
+      }),
+      timeout: GH_PR_VIEW_TIMEOUT_MS,
+      maxBuffer: GH_PR_VIEW_MAX_BUFFER_BYTES,
+    }));
   } catch (error) {
     return classifyPullRequestViewError(error);
   }
@@ -441,19 +612,25 @@ export async function getPullRequestForBranch(
   return { outcome: "found", pullRequest };
 }
 
-/**
- * Mutate the GitHub pull request for `branch`. Unlike pull-request detection,
- * mutation failures are meaningful and are surfaced to the caller.
- */
-export async function runPullRequestActionForBranch(
-  args: RunPullRequestActionForBranchArgs,
+export async function runPullRequestActionForCurrentBranch(
+  args: RunPullRequestActionForCurrentBranchArgs,
 ): Promise<void> {
-  const ghArgs = buildPullRequestActionArgs(args.action, args.branch);
+  const target = await getPullRequestTarget(args);
+  if (target.outcome === "unavailable") {
+    throw new WorkspaceError("git_host_command_failed", target.message);
+  }
+  const ghArgs = buildPullRequestActionArgs(
+    args.action,
+    target.outcome === "upstream-branch" ? target.selector : null,
+  );
   try {
     await execFileAsync("gh", ghArgs, {
       cwd: args.cwd,
       encoding: "utf8",
-      env: sanitizeInheritedChildProcessEnv({ env: process.env }),
+      env: sanitizeInheritedChildProcessEnv({
+        env: process.env,
+        ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
+      }),
       timeout: GH_PR_ACTION_TIMEOUT_MS,
       maxBuffer: GH_PR_ACTION_MAX_BUFFER_BYTES,
     });

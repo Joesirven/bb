@@ -13,18 +13,20 @@ import {
   type PluginComposerPlusMenuContribution,
   type PluginComposerPlusMenuSelection,
 } from "@/components/plugin/PluginComposerActions";
+import { useResolvedComposerPlusMenuItems } from "@/components/plugin/composer-slot-hooks";
+import { useOptionalPluginComposerView } from "@/components/plugin/plugin-composer-host";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import { COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS } from "@bb/shared-ui/coarse-pointer-sizing";
-import type { ProviderPromptActionCommand } from "./mentions/command-trigger";
+import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@bb/shared-ui/chrome-style-tokens";
+import { CREATE_PLUGIN_PROMPT } from "@bb/client-core";
+import type { ProviderPromptActionCommand } from "@bb/client-core";
 
-export type PromptBoxActionKind = "skills" | "plan" | "goal" | "automation";
+type PromptBoxActionKind = "skills" | "plan" | "goal" | "automation" | "plugin";
 
 export interface PromptBoxAction {
   kind: PromptBoxActionKind;
   text: string;
   command?: ProviderPromptActionCommand;
-  label?: string;
-  disabled?: boolean;
 }
 
 interface PromptBoxActionsMenuProps {
@@ -35,10 +37,28 @@ interface PromptBoxActionsMenuProps {
   pluginItems?: readonly PluginComposerPlusMenuContribution[];
 }
 
+export function ComposerPlusMenuSlot({
+  includePluginContributions = true,
+  ...props
+}: Omit<PromptBoxActionsMenuProps, "pluginItems"> & {
+  includePluginContributions?: boolean;
+}) {
+  const view = useOptionalPluginComposerView();
+  const pluginItems = useResolvedComposerPlusMenuItems(
+    includePluginContributions ? (view?.scope.kind ?? null) : null,
+  );
+  return <PromptBoxActionsMenu {...props} pluginItems={pluginItems} />;
+}
+
 export const AUTOMATION_PROMPT_ACTION: PromptBoxAction = {
   kind: "automation",
   command: { trigger: "/", name: "automation", trailingText: " " },
   text: "/automation ",
+};
+
+export const CREATE_PLUGIN_PROMPT_ACTION: PromptBoxAction = {
+  kind: "plugin",
+  text: CREATE_PLUGIN_PROMPT,
 };
 
 const PROMPT_ACTION_ORDER: readonly PromptBoxActionKind[] = [
@@ -46,6 +66,7 @@ const PROMPT_ACTION_ORDER: readonly PromptBoxActionKind[] = [
   "plan",
   "goal",
   "automation",
+  "plugin",
 ];
 
 const PROMPT_ACTION_PRESENTATION = {
@@ -65,18 +86,25 @@ const PROMPT_ACTION_PRESENTATION = {
     label: "Automation",
     icon: "Repeat",
   },
+  plugin: {
+    label: "Plugin",
+    icon: "Plug02",
+  },
 } as const satisfies Record<
   PromptBoxActionKind,
   { label: string; icon: IconName }
 >;
 
-export function withAutomationPromptAction(
+export function withAppPromptActions(
   actions: readonly PromptBoxAction[],
 ): PromptBoxAction[] {
-  if (actions.some((action) => action.kind === "automation")) {
-    return [...actions];
-  }
-  return [...actions, AUTOMATION_PROMPT_ACTION];
+  const appActions = [AUTOMATION_PROMPT_ACTION, CREATE_PLUGIN_PROMPT_ACTION];
+  return [
+    ...actions,
+    ...appActions.filter(
+      (appAction) => !actions.some((action) => action.kind === appAction.kind),
+    ),
+  ];
 }
 
 function orderedPromptActions(
@@ -152,15 +180,11 @@ export function PromptBoxActionsMenu({
           aria-label="Prompt actions"
           className={cn(
             COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS,
-            // Outdent so the "+" glyph lines up with the placeholder/text
-            // (toolbar px-3.5 + button px-2 sits 6px right of the editor's px-4).
+            CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS,
             "-ml-1.5",
           )}
         >
-          <Icon
-            name={isAttaching ? "Spinner" : "Plus"}
-            className={cn("size-4", isAttaching && "animate-spin")}
-          />
+          <Icon name="Plus" className="size-4" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
@@ -207,7 +231,6 @@ export function PromptBoxActionsMenu({
           return (
             <DropdownMenuItem
               key={action.kind}
-              disabled={action.disabled}
               onSelect={() => {
                 selectedItemRef.current = true;
                 onAction(action);
@@ -218,32 +241,22 @@ export function PromptBoxActionsMenu({
                 className="size-4 text-muted-foreground"
                 aria-hidden
               />
-              {action.label ?? presentation.label}
+              {presentation.label}
             </DropdownMenuItem>
           );
         })}
         {pluginItems.length > 0 ? <DropdownMenuSeparator /> : null}
-        {pluginItems.map((contribution, index) => {
-          const contributingPluginCount = new Set(
-            pluginItems.map((candidate) => candidate.pluginId),
-          ).size;
-          const previous = pluginItems[index - 1];
-          const startsPluginGroup =
-            contributingPluginCount >= 2 &&
-            previous?.pluginId !== contribution.pluginId;
-          return (
-            <PluginComposerPlusMenuEntry
-              key={`${contribution.pluginId}/${contribution.customizationId}/${contribution.item.id}/${contribution.generation}`}
-              contribution={contribution}
-              showPluginLabel={startsPluginGroup}
-              onSelected={(selection) => {
-                selectedItemRef.current = true;
-                pluginSelectionRef.current = selection;
-                queueMicrotask(() => restorePluginComposerFocus(selection));
-              }}
-            />
-          );
-        })}
+        {pluginItems.map((contribution) => (
+          <PluginComposerPlusMenuEntry
+            key={contribution.key}
+            contribution={contribution}
+            onSelected={(selection) => {
+              selectedItemRef.current = true;
+              pluginSelectionRef.current = selection;
+              queueMicrotask(() => restorePluginComposerFocus(selection));
+            }}
+          />
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );

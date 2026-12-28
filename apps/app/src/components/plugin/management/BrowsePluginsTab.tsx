@@ -1,264 +1,419 @@
-import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useDebounceValue } from "usehooks-ts";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import { Button } from "@bb/shared-ui/button";
 import {
-  ResourceBrowseCard,
-  ResourceBrowseGrid,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@bb/shared-ui/dropdown-menu";
+import { Icon } from "@bb/shared-ui/icon";
+import bbLogoUrl from "../../../../../../assets/bb-logo.svg";
+import { OpenPluginGuideButton } from "./OpenPluginGuideButton";
+import { cn } from "@bb/shared-ui/lib/utils";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import {
   ResourceCollectionViewport,
-  ResourceInstallControl,
   ResourceListState,
-  ResourceMultiSelectMenu,
-  ResourceSortMenu,
-  ResourceToolbar,
+  ResourceShelfAction,
+  ResourceSourceShelf,
+  useResourceRouteLabel,
 } from "@bb/shared-ui/resource-list";
-import {
-  ConfirmDeleteDialog,
-  ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
-import { appToast } from "@/components/ui/app-toast";
-import { pluginIconName } from "@/components/plugin/PluginIcon";
-import {
-  invalidatePluginCatalogSearch,
-  invalidatePluginList,
-} from "@/hooks/cache-owners/plugin-cache-owner";
-import {
-  usePluginCatalogSearch,
-  type PluginCatalogSearchEntry,
-} from "@/hooks/queries/plugin-catalog-queries";
-import { removePlugin } from "@/hooks/queries/plugin-settings-queries";
+import { BrowseArchetypeCards } from "@/components/plugin/browse-hero/BrowseArchetypeCards";
+import { BrowseHeroCarousel } from "@/components/plugin/browse-hero/BrowseHeroCarousel";
+import { nextComposerRequestNonce } from "@/components/plugin/browse-hero/browse-hero-archetypes";
+import { TOOLS_PAGE_BAND_CLASSES } from "@/components/tools/tools-navigation";
+import { getPluginsRoutePath } from "@/lib/route-paths";
+import { usePluginCatalogSearch } from "@/hooks/queries/plugin-catalog-queries";
 import type { AddPluginInitial } from "./AddPluginDialog";
-import { PlaceholderBadge } from "./plugin-ui";
+import { PluginCatalogCard, PluginCatalogGrid } from "./PluginCatalogCard";
+import {
+  PluginBrowseToolbar,
+  pluginBrowseSort,
+  pluginBrowseSortDirection,
+} from "./PluginBrowseControls";
+import {
+  pluginBrowseShelves,
+  pluginCategoryFilterId,
+  pluginCategoryFilterOptions,
+  sortPluginEntries,
+  type PluginBrowseShelf,
+} from "./plugin-browse-discovery";
+import { pluginCatalogCategoryMutedAccentStyle } from "./plugin-ui";
 
-/** Browse BB's official plugins, bundled with the app. */
+const SHELF_ENTRY_LIMIT = 6;
+
 export function BrowsePluginsTab({
   onInstall,
   onOpenPlugin,
+  onInstallFromSource,
 }: {
   onInstall: (initial: AddPluginInitial) => void;
-  onOpenPlugin: (pluginId: string) => void;
+  onOpenPlugin: (pluginId: string, trigger: HTMLButtonElement) => void;
+  onInstallFromSource: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  // Empty means unfiltered, matching the Type filters on Installed and Skills.
-  const [categories, setCategories] = useState<string[]>([]);
-  const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
-  const [debouncedQuery] = useDebounceValue(query.trim(), 300);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const shelfKey = searchParams.get("shelf");
+  const isCategoryShelf = shelfKey?.startsWith("category:") ?? false;
+  const query = searchParams.get("query") ?? "";
+  const creationViewActive = searchParams.get("view") === "create";
+  const selectedCategories = useMemo(
+    () => (isCategoryShelf ? [] : searchParams.getAll("category")),
+    [isCategoryShelf, searchParams],
+  );
+  const requestedSort = pluginBrowseSort(searchParams.get("sort"));
+  const sortDirection =
+    pluginBrowseSortDirection(searchParams.get("direction")) ?? "desc";
+  const [heroRequest, setHeroRequest] = useState<{
+    nonce: number;
+    seed?: string;
+    close?: boolean;
+  } | null>(() =>
+    creationViewActive ? { nonce: nextComposerRequestNonce() } : null,
+  );
+  const [requestedCreationView, setRequestedCreationView] =
+    useState(creationViewActive);
+  const [composing, setComposing] = useState(false);
+  const debouncedQuery = useDebouncedValue(query.trim(), 300);
   const searchQuery = usePluginCatalogSearch(debouncedQuery, { enabled: true });
-  const entries = searchQuery.data ?? [];
-  const availableCategories: string[] = [];
-  for (const entry of entries) {
-    if (!availableCategories.includes(entry.category)) {
-      availableCategories.push(entry.category);
-    }
-  }
-  for (const selected of categories) {
-    if (!availableCategories.includes(selected)) {
-      availableCategories.push(selected);
-    }
-  }
-  const categoryOptions = availableCategories.map((name) => ({
-    id: name,
-    label: name,
-  }));
-  const visibleEntries = (
-    categories.length === 0
-      ? entries
-      : entries.filter((entry) => categories.includes(entry.category))
-  )
-    .slice()
-    .sort((left, right) => {
-      const result = left.displayName.localeCompare(right.displayName);
-      if (result !== 0) return sortDirection === "asc" ? result : -result;
-      return left.entryId.localeCompare(right.entryId);
+  const catalogQuery = usePluginCatalogSearch("", {
+    enabled: shelfKey !== null,
+  });
+  const activeQuery = shelfKey === null ? searchQuery : catalogQuery;
+  const catalog = activeQuery.data ?? { entries: [], collections: [] };
+  const entries = useMemo(
+    () => catalog.entries.filter((entry) => entry.compatible),
+    [catalog.entries],
+  );
+  const selectedShelf = useMemo(
+    () =>
+      shelfKey === null
+        ? undefined
+        : pluginBrowseShelves({
+            entries,
+            collections: catalog.collections,
+          }).find((shelf) => shelf.key === shelfKey),
+    [catalog.collections, entries, shelfKey],
+  );
+  useResourceRouteLabel(selectedShelf?.label ?? null);
+  const shelfEntries = useMemo(
+    () => (shelfKey === null ? entries : (selectedShelf?.entries ?? [])),
+    [entries, selectedShelf, shelfKey],
+  );
+  const installsKnown = shelfEntries.some((entry) => entry.installs !== null);
+  const sort =
+    requestedSort === "most-installed" && !installsKnown ? null : requestedSort;
+  const categoryOptions = useMemo(
+    () => pluginCategoryFilterOptions(shelfEntries, selectedCategories),
+    [shelfEntries, selectedCategories],
+  );
+  const filteredEntries = useMemo(() => {
+    const selected = new Set(selectedCategories);
+    const matchingSearch =
+      shelfKey !== null && debouncedQuery !== ""
+        ? new Set(
+            searchQuery.data?.entries.map(
+              (entry) => `${entry.marketplace}/${entry.entryId}`,
+            ),
+          )
+        : null;
+    return shelfEntries.filter(
+      (entry) =>
+        (selected.size === 0 || selected.has(pluginCategoryFilterId(entry))) &&
+        (matchingSearch === null ||
+          matchingSearch.has(`${entry.marketplace}/${entry.entryId}`)),
+    );
+  }, [
+    debouncedQuery,
+    searchQuery.data?.entries,
+    selectedCategories,
+    shelfEntries,
+    shelfKey,
+  ]);
+  const shelves = useMemo(
+    () =>
+      pluginBrowseShelves({
+        entries: filteredEntries,
+        collections: catalog.collections,
+      }),
+    [catalog.collections, filteredEntries],
+  );
+  const flatEntries = useMemo(
+    () =>
+      sort === null
+        ? filteredEntries
+        : sortPluginEntries(filteredEntries, sort, sortDirection),
+    [filteredEntries, sort, sortDirection],
+  );
+  const browseParams = new URLSearchParams(searchParams);
+  browseParams.delete("shelf");
+  const browseSearch = browseParams.toString();
+
+  const changeSearchParams = (
+    change: (next: URLSearchParams) => void,
+    replace = true,
+  ) => {
+    const next = new URLSearchParams(searchParams);
+    change(next);
+    setSearchParams(next, { replace });
+  };
+  const openComposer = (seed?: string) =>
+    setHeroRequest({
+      nonce: nextComposerRequestNonce(),
+      ...(seed === undefined ? {} : { seed }),
     });
+  if (requestedCreationView !== creationViewActive) {
+    setRequestedCreationView(creationViewActive);
+    setHeroRequest({
+      nonce: nextComposerRequestNonce(),
+      ...(creationViewActive ? {} : { close: true }),
+    });
+  }
+  useEffect(() => {
+    if (heroRequest === null) return;
+    const viewport = document.getElementById("plugins-browse-results");
+    viewport?.scrollTo?.({
+      top: 0,
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? "auto"
+        : "smooth",
+    });
+  }, [heroRequest]);
 
   return (
     <ResourceCollectionViewport
+      key={shelfKey ?? "browse"}
       scrollId="plugins-browse-results"
-      contentClassName="space-y-4"
-      toolbar={
-        <ResourceToolbar
-          searchValue={query}
-          searchPlaceholder="Search plugins"
-          onSearchChange={setQuery}
-          controls={
-            <>
-              {categoryOptions.length > 0 ? (
-                <ResourceMultiSelectMenu
-                  label="Category"
-                  icon="SlidersHorizontal"
-                  compact
-                  selectedValues={categories}
-                  options={categoryOptions}
-                  onChange={setCategories}
-                />
-              ) : null}
-              <ResourceSortMenu
-                value="alpha"
-                direction={sortDirection}
-                compact
-                options={[{ id: "alpha", label: "Plugin name" }]}
-                onChange={() =>
-                  setSortDirection((current) =>
-                    current === "asc" ? "desc" : "asc",
-                  )
-                }
-              />
-            </>
-          }
-        />
-      }
+      contentClassName="[&>div]:block!"
     >
-      {searchQuery.isError && entries.length > 0 ? (
-        <p className="text-xs text-warning-text" role="status">
-          Showing cached catalog results because the latest search failed.
-        </p>
-      ) : null}
+      <div className={cn("space-y-7 pb-8", TOOLS_PAGE_BAND_CLASSES)}>
+        {shelfKey !== null ? (
+          <div className="w-full space-y-2">
+            <Link
+              to={{ pathname: getPluginsRoutePath(), search: browseSearch }}
+              className="-ml-1 inline-flex items-center gap-1 rounded-sm px-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Icon name="ChevronLeft" className="size-3" aria-hidden />
+              Browse plugins
+            </Link>
+            {selectedShelf === undefined ? null : (
+              <h1 className="flex flex-wrap items-center gap-2 text-xl font-semibold text-foreground">
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  {selectedShelf.key.startsWith("category:") ? (
+                    <span
+                      className="size-2 shrink-0 rounded-full"
+                      style={pluginCatalogCategoryMutedAccentStyle(
+                        selectedShelf.categoryId,
+                      )}
+                      aria-hidden
+                    />
+                  ) : null}
+                  {selectedShelf.label}
+                </span>{" "}
+                <span className="rounded-md bg-muted px-2 py-1 text-2xs font-medium tabular-nums text-subtle-foreground">
+                  {selectedShelf.entries.length.toLocaleString()}{" "}
+                  {selectedShelf.entries.length === 1 ? "plugin" : "plugins"}
+                </span>
+              </h1>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-3">
+              <OpenPluginGuideButton />
+              <div className="flex shrink-0 items-stretch">
+                <Button
+                  className="rounded-r-none"
+                  onClick={() => {
+                    if (creationViewActive) return;
+                    changeSearchParams(
+                      (next) => next.set("view", "create"),
+                      false,
+                    );
+                  }}
+                >
+                  <Icon name="MessageSquarePlus" className="size-3.5" />
+                  <span>
+                    Create <span className="hidden sm:inline">a</span> plugin
+                  </span>
+                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      aria-label="Create a plugin options"
+                      className="rounded-l-none border-l border-l-primary-foreground/20 px-1.5"
+                    >
+                      <Icon name="ChevronDown" className="size-4" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-max min-w-40">
+                    <DropdownMenuItem onSelect={onInstallFromSource}>
+                      <Icon name="Download" className="size-4" />
+                      Install from source
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </div>
 
-      {searchQuery.isPending ? (
-        <ResourceListState state="loading" message="Loading plugins" />
-      ) : entries.length === 0 ? (
-        <ResourceListState
-          state={searchQuery.isError ? "error" : "empty"}
-          message={
-            searchQuery.isError
-              ? "BB's official plugins are unavailable."
-              : "No plugins match this search."
-          }
-          onRetry={
-            searchQuery.isError
-              ? () => {
-                  void searchQuery.refetch();
-                }
-              : undefined
-          }
-        />
-      ) : (
-        <div className="space-y-3">
-          {visibleEntries.length === 0 ? (
-            <ResourceListState
-              state="empty"
-              message="No plugins match these filters."
+            <div className={cn(!composing && "hidden sm:block")}>
+              <BrowseHeroCarousel
+                openRequest={heroRequest}
+                onComposingChange={setComposing}
+              />
+            </div>
+          </>
+        )}
+
+        {composing && shelfKey === null ? (
+          <BrowseArchetypeCards onCreate={openComposer} />
+        ) : (
+          <section className="space-y-6">
+            <PluginBrowseToolbar
+              query={query}
+              selectedCategories={selectedCategories}
+              categoryOptions={categoryOptions}
+              showCategoryFilter={!isCategoryShelf}
+              sort={sort}
+              sortDirection={sortDirection}
+              installsKnown={installsKnown}
+              changeSearchParams={changeSearchParams}
             />
-          ) : (
-            <ResourceBrowseGrid className="grid-cols-[repeat(auto-fill,minmax(min(100%,18rem),1fr))] gap-2">
-              {visibleEntries.map((entry) => (
-                <BrowseCard
-                  key={entry.entryId}
-                  entry={entry}
-                  installedPluginId={entry.installed ? entry.pluginId : null}
-                  onInstall={onInstall}
-                  onOpenPlugin={onOpenPlugin}
-                />
-              ))}
-            </ResourceBrowseGrid>
-          )}
-        </div>
-      )}
+
+            {(searchQuery.isError || activeQuery.isError) &&
+            entries.length > 0 ? (
+              <p className="text-xs text-warning-text" role="status">
+                The latest search failed. The page shows saved catalog results.
+              </p>
+            ) : null}
+            {activeQuery.isPending ||
+            (shelfKey !== null &&
+              debouncedQuery !== "" &&
+              searchQuery.isPending) ? (
+              <ResourceListState state="loading" message="Loading plugins" />
+            ) : activeQuery.isError && entries.length === 0 ? (
+              <ResourceListState
+                state="error"
+                message="The plugin catalog is not available."
+                onRetry={() => void activeQuery.refetch()}
+              />
+            ) : shelfKey !== null && selectedShelf === undefined ? (
+              <ResourceListState state="empty" message="Shelf not found." />
+            ) : entries.length === 0 ? (
+              <ResourceListState
+                state="empty"
+                message="No plugins match this search."
+              />
+            ) : searchQuery.isError && searchQuery.data === undefined ? (
+              <ResourceListState
+                state="error"
+                message="The plugin search is not available."
+                onRetry={() => void searchQuery.refetch()}
+              />
+            ) : filteredEntries.length === 0 ? (
+              <ResourceListState
+                state="empty"
+                message="No plugins match these category filters."
+              />
+            ) : sort === null && shelfKey === null ? (
+              <div className="space-y-8" data-testid="plugin-browse-shelves">
+                {shelves.map((shelf) => (
+                  <BrowseShelf
+                    key={shelf.key}
+                    shelf={shelf}
+                    onInstall={onInstall}
+                    onOpenPlugin={onOpenPlugin}
+                  />
+                ))}
+              </div>
+            ) : (
+              <PluginCatalogGrid
+                entries={flatEntries}
+                showCategory={!isCategoryShelf}
+                onInstall={onInstall}
+                onOpenPlugin={onOpenPlugin}
+              />
+            )}
+          </section>
+        )}
+      </div>
     </ResourceCollectionViewport>
   );
 }
 
-function BrowseCard({
-  entry,
-  installedPluginId,
+function BrowseShelf({
+  shelf,
   onInstall,
   onOpenPlugin,
 }: {
-  entry: PluginCatalogSearchEntry;
-  installedPluginId: string | null;
+  shelf: PluginBrowseShelf;
   onInstall: (initial: AddPluginInitial) => void;
-  onOpenPlugin: (pluginId: string) => void;
+  onOpenPlugin: (pluginId: string, trigger: HTMLButtonElement) => void;
 }) {
-  const queryClient = useQueryClient();
-  const [confirmingUninstall, setConfirmingUninstall] = useState(false);
-  const uninstall = useMutation({
-    mutationFn: () => {
-      if (installedPluginId === null) {
-        throw new Error("Installed plugin id is unavailable");
-      }
-      return removePlugin(fetch, installedPluginId);
-    },
-    onSuccess: () => {
-      setConfirmingUninstall(false);
-      invalidatePluginList({ queryClient });
-      invalidatePluginCatalogSearch({ queryClient });
-      appToast.success(`${entry.displayName} uninstalled`);
-    },
-    onError: (error) => {
-      appToast.error(`Uninstalling ${entry.displayName} failed`, {
-        description: error instanceof Error ? error.message : String(error),
-      });
-    },
-  });
-
-  const leading = (
-    <PlaceholderBadge
-      className="size-6"
-      iconName={pluginIconName(entry.icon)}
-    />
-  );
-  const description =
-    entry.description.length > 0 ? entry.description : undefined;
-  const descriptionArea = (
-    <span className="block min-h-[2lh]">{description}</span>
-  );
-  const byline =
-    !entry.compatible && entry.incompatibleReason !== null ? (
-      <span className="text-warning-text">{entry.incompatibleReason}</span>
-    ) : undefined;
-  const headerAction =
-    installedPluginId !== null ? (
-      <ResourceInstallControl
-        accessibleLabel={`Uninstall ${entry.displayName}`}
-        pending={uninstall.isPending}
-        presentation="icon"
-        tooltip={`Uninstall ${entry.displayName}`}
-        className="border-transparent bg-transparent text-[color:color-mix(in_oklab,var(--success)_72%,var(--ink))] shadow-none hover:border-transparent hover:bg-transparent hover:text-[color:color-mix(in_oklab,var(--success)_72%,var(--ink))] focus-visible:border-transparent focus-visible:bg-transparent focus-visible:text-[color:color-mix(in_oklab,var(--success)_72%,var(--ink))]"
-        onAction={() => setConfirmingUninstall(true)}
-      />
-    ) : (
-      <ResourceInstallControl
-        accessibleLabel={`Install ${entry.displayName}`}
-        disabled={!entry.compatible}
-        presentation="icon"
-        tooltip={`Install ${entry.displayName}`}
-        onAction={() =>
-          onInstall({
-            entryId: entry.entryId,
-            displayName: entry.displayName,
-            icon: entry.icon,
-          })
-        }
-      />
-    );
-
+  const [searchParams] = useSearchParams();
+  const shelfParams = new URLSearchParams(searchParams);
+  shelfParams.set("shelf", shelf.key);
+  const visible = shelf.entries.slice(0, SHELF_ENTRY_LIMIT);
   return (
-    <>
-      <ResourceBrowseCard
-        className="min-h-20 gap-x-2 gap-y-1.5 p-2.5"
-        leading={leading}
-        title={entry.displayName}
-        description={descriptionArea}
-        byline={byline}
-        headerAction={headerAction}
-        openLabel={`Open ${entry.displayName} details`}
-        onOpen={() => onOpenPlugin(entry.pluginId)}
-      />
-      <ConfirmDeleteDialog
-        open={confirmingUninstall}
-        onOpenChange={(open) => {
-          if (!uninstall.isPending) setConfirmingUninstall(open);
-        }}
-      >
-        <ConfirmDeleteDialogContent
-          title={`Uninstall ${entry.displayName}?`}
-          description="The plugin will be removed from this BB host. Plugin data may be retained for a future reinstall."
-          confirmLabel={uninstall.isPending ? "Uninstalling…" : "Uninstall"}
-          pending={uninstall.isPending}
-          onConfirm={() => uninstall.mutate()}
-          onCancel={() => setConfirmingUninstall(false)}
-        />
-      </ConfirmDeleteDialog>
-    </>
+    <ResourceSourceShelf
+      label={shelf.label}
+      description={shelf.description}
+      hideDescriptionOnMobile
+      leading={
+        shelf.key === "collection:bb-official" ? (
+          <span
+            className="size-4 shrink-0 bg-current text-foreground"
+            style={{ mask: `url(${bbLogoUrl}) center / contain no-repeat` }}
+            aria-hidden
+          />
+        ) : shelf.key === "collection:new-and-notable" ? (
+          <Icon name="News01" className="size-4 text-foreground" aria-hidden />
+        ) : (
+          <span
+            className="size-2 rounded-full"
+            style={pluginCatalogCategoryMutedAccentStyle(shelf.categoryId)}
+            aria-hidden
+          />
+        )
+      }
+      browseAction={
+        shelf.entries.length > 2 ? (
+          <ResourceShelfAction
+            asChild
+            className={cn(
+              "underline underline-offset-4",
+              shelf.entries.length <= SHELF_ENTRY_LIMIT && "sm:hidden",
+            )}
+          >
+            <Link
+              to={{
+                pathname: getPluginsRoutePath(),
+                search: shelfParams.toString(),
+              }}
+              aria-label={`See all ${shelf.label}`}
+            >
+              See all
+            </Link>
+          </ResourceShelfAction>
+        ) : undefined
+      }
+    >
+      <div data-plugin-shelf>
+        <div
+          data-plugin-shelf-grid
+          className="grid gap-2 max-sm:[&>*:nth-child(n+3)]:hidden"
+        >
+          {visible.map((entry) => (
+            <PluginCatalogCard
+              key={`${entry.marketplace}/${entry.entryId}`}
+              entry={entry}
+              showCategory={false}
+              onInstall={onInstall}
+              onOpenPlugin={onOpenPlugin}
+            />
+          ))}
+        </div>
+      </div>
+    </ResourceSourceShelf>
   );
 }

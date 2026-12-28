@@ -11,7 +11,10 @@ import { WebSocket, WebSocketServer, type RawData } from "ws";
 import type { HostDaemonConnectTunnelIdentity } from "@bb/host-daemon-contract";
 import type { HostDaemonLogger } from "../logger.js";
 import {
+  buildMachineSharePublicOrigin,
+  buildMachineTunnelUrl,
   ConnectTunnelClient,
+  resolveTrustedConnectGate,
   type ConnectTunnelFetch,
   type ConnectTunnelStatus,
   type CreateTunnelWebSocket,
@@ -117,6 +120,33 @@ afterEach(async () => {
 });
 
 describe("ConnectTunnelClient", () => {
+  it("allows HTTP only for a local machine gate and derives ws URLs", () => {
+    expect(
+      resolveTrustedConnectGate("http://owner.bb.localhost:42745"),
+    ).toEqual({
+      apiOrigin: "http://owner.bb.localhost:42745",
+      baseDomain: "bb.localhost:42745",
+    });
+    expect(
+      buildMachineTunnelUrl({
+        label: "sawyer-air",
+        baseDomain: "bb.localhost:42745",
+      }),
+    ).toBe("ws://sawyer-air.bb.localhost:42745/__tunnel?v=1");
+    expect(
+      buildMachineSharePublicOrigin(
+        { label: "sawyer-air", baseDomain: "bb.localhost:42745" },
+        4173,
+      ),
+    ).toBe("http://sawyer-air--4173.bb.localhost:42745");
+    expect(() => resolveTrustedConnectGate("http://owner.getbb.app")).toThrow(
+      "require HTTPS",
+    );
+    expect(() =>
+      resolveTrustedConnectGate("https://owner.bb.localhost:42745"),
+    ).toThrow("HTTP for a local *.localhost");
+  });
+
   it("assigns its own label at the enrolled gate, dials on first share, and closes on the last", async () => {
     const gateServer = createServer();
     const gatePort = await listen(gateServer);
@@ -154,8 +184,6 @@ describe("ConnectTunnelClient", () => {
     expect(identities).toEqual([
       { label: "sawyer-air", baseDomain: "getbb.app" },
     ]);
-    // The share declaration supplied only a port. The credential destination
-    // is derived exclusively from the daemon's enrollment server.
     expect(requestedUrls).toEqual(["wss://sawyer-air.getbb.app/__tunnel?v=1"]);
     expect(credentials).toEqual(["Bearer bbcm_machine-secret"]);
     await waitFor(() => client.status().state === "connected", "connected");
@@ -321,11 +349,6 @@ describe("ConnectTunnelClient", () => {
     });
     client.replaceShareSet({ generation: 1, ports: [3000] });
 
-    // Wait on the client's own connected state, not the gate accepting the
-    // socket: the server's "connection" event (sockets.length === 1) fires just
-    // before the client WebSocket "open" handler flips status to "connected",
-    // so asserting status right after the server-side wait raced with that
-    // transition and intermittently observed "reconnecting".
     await waitFor(
       () => client.status().state === "connected",
       "client connected after retried handshakes",

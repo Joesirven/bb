@@ -6,14 +6,18 @@ import { readJson } from "../helpers/json.js";
 import { withTestHarness } from "../helpers/test-app.js";
 
 describe("experiments settings", () => {
-  it("defaults experiments to off in /system/config", async () => {
+  it("serves the shipped experiment defaults in /system/config", async () => {
     await withTestHarness(async (harness) => {
       const response = await harness.app.request("/api/v1/system/config");
       expect(response.status).toBe(200);
       const body = systemConfigResponseSchema.parse(await readJson(response));
       expect(body.experiments).toEqual({
-        claudeCodeMockCliTraffic: false,
-        toolsHub: false,
+        changelogPreview: false,
+        mobileApp: false,
+        multiMachinePicker: false,
+        serverMove: false,
+        sidebarProgressiveDisclosure: false,
+        timelineWindowing: false,
       });
     });
   });
@@ -24,26 +28,42 @@ describe("experiments settings", () => {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          claudeCodeMockCliTraffic: true,
-          toolsHub: true,
+          changelogPreview: true,
+          mobileApp: true,
+          multiMachinePicker: true,
+          serverMove: true,
+          sidebarProgressiveDisclosure: true,
+          timelineWindowing: true,
         }),
       });
       expect(put.status).toBe(200);
       expect(experimentsSchema.parse(await readJson(put))).toEqual({
-        claudeCodeMockCliTraffic: true,
-        toolsHub: true,
+        changelogPreview: true,
+        mobileApp: true,
+        multiMachinePicker: true,
+        serverMove: true,
+        sidebarProgressiveDisclosure: true,
+        timelineWindowing: true,
       });
       expect(getExperiments(harness.db)).toEqual({
-        claudeCodeMockCliTraffic: true,
-        toolsHub: true,
+        changelogPreview: true,
+        mobileApp: true,
+        multiMachinePicker: true,
+        serverMove: true,
+        sidebarProgressiveDisclosure: true,
+        timelineWindowing: true,
       });
 
       const config = await harness.app.request("/api/v1/system/config");
       expect(
         systemConfigResponseSchema.parse(await readJson(config)).experiments,
       ).toEqual({
-        claudeCodeMockCliTraffic: true,
-        toolsHub: true,
+        changelogPreview: true,
+        mobileApp: true,
+        multiMachinePicker: true,
+        serverMove: true,
+        sidebarProgressiveDisclosure: true,
+        timelineWindowing: true,
       });
     });
   });
@@ -57,8 +77,12 @@ describe("experiments settings", () => {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          claudeCodeMockCliTraffic: false,
-          toolsHub: false,
+          changelogPreview: false,
+          mobileApp: false,
+          multiMachinePicker: false,
+          serverMove: false,
+          sidebarProgressiveDisclosure: false,
+          timelineWindowing: false,
         }),
       });
       expect(put.status).toBe(200);

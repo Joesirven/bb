@@ -1,8 +1,6 @@
-/* shadcn/ui-derived */
 import * as React from "react";
 import { flushSync } from "react-dom";
 import { Slot } from "@radix-ui/react-slot";
-import { Drawer as DrawerPrimitive } from "vaul";
 
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { cn } from "@bb/shared-ui/lib/utils";
@@ -10,31 +8,38 @@ import { Button } from "@bb/shared-ui/button";
 import { COARSE_POINTER_HEADER_ICON_BUTTON_CLASS } from "@bb/shared-ui/coarse-pointer-sizing";
 import { Skeleton } from "@bb/shared-ui/skeleton";
 import { Icon } from "@bb/shared-ui/icon";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@bb/shared-ui/tooltip";
+import { setCompactSidebarDrawerShowing } from "./sidebar-mobile-drawer-visibility.js";
+import { usePanelShelfState } from "./secondary-panel-shelf-visibility.js";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@bb/shared-ui/tooltip";
+  findTouchById,
+  hasTextSelectionWithin,
+  isHorizontallyScrollableElement,
+} from "./gesture-dom.js";
+import { useHorizontalDismissDrag } from "./use-horizontal-dismiss-drag.js";
 
 const SIDEBAR_WIDTH = "16rem";
-const SIDEBAR_WIDTH_MOBILE = "min(90vw, 320px)";
-const SIDEBAR_WIDTH_ICON = "3rem";
+const SIDEBAR_MOBILE_VIEWPORT_FRACTION = 0.76;
+const SIDEBAR_WIDTH_MOBILE = `min(${SIDEBAR_MOBILE_VIEWPORT_FRACTION * 100}vw, 320px)`;
 const SIDEBAR_MOBILE_SWIPE_BROWSER_EDGE_GUARD_PX = 24;
+const SIDEBAR_MOBILE_SWIPE_OPEN_EDGE_ZONE_PX = 72;
 const SIDEBAR_MOBILE_SWIPE_OPEN_INTENT_PX = 12;
 const SIDEBAR_MOBILE_SWIPE_OPEN_RATIO = 0.33;
 const SIDEBAR_MOBILE_SWIPE_OPEN_FLING_MIN_RATIO = 0.12;
 const SIDEBAR_MOBILE_SWIPE_OPEN_FLING_VELOCITY_PX_PER_SEC = 450;
 const SIDEBAR_MOBILE_DRAG_SETTLE_MS = 220;
+const SIDEBAR_MOBILE_REALIZE_TIMEOUT_MS = 1000;
 const SIDEBAR_MOBILE_DRAG_SETTLE_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
-const SIDEBAR_MOBILE_PANEL_SETTLE_TRANSITION = `transform ${SIDEBAR_MOBILE_DRAG_SETTLE_MS}ms ${SIDEBAR_MOBILE_DRAG_SETTLE_EASING}`;
-const SIDEBAR_MOBILE_BACKDROP_SETTLE_TRANSITION = `opacity ${SIDEBAR_MOBILE_DRAG_SETTLE_MS}ms ${SIDEBAR_MOBILE_DRAG_SETTLE_EASING}`;
+const SIDEBAR_MOBILE_SHELF_SETTLE_TRANSITION = `translate ${SIDEBAR_MOBILE_DRAG_SETTLE_MS}ms ${SIDEBAR_MOBILE_DRAG_SETTLE_EASING}`;
+const SIDEBAR_MOBILE_SHELF_BACKDROP_SETTLE_TRANSITION = `opacity ${SIDEBAR_MOBILE_DRAG_SETTLE_MS}ms ${SIDEBAR_MOBILE_DRAG_SETTLE_EASING}, translate ${SIDEBAR_MOBILE_DRAG_SETTLE_MS}ms ${SIDEBAR_MOBILE_DRAG_SETTLE_EASING}`;
 const SIDEBAR_MOBILE_WHEEL_SWIPE_OPEN_DISTANCE_PX = 90;
 const SIDEBAR_MOBILE_WHEEL_SWIPE_RESET_MS = 250;
+const SIDEBAR_MOBILE_SHELF_INSET_TRANSITION_CLASS =
+  "max-md:[transition:translate_220ms_cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none!";
+const SIDEBAR_MOBILE_BACKDROP_TRANSITION_CLASS =
+  "[transition:opacity_220ms_cubic-bezier(0.32,0.72,0,1),translate_220ms_cubic-bezier(0.32,0.72,0,1)]";
 const SIDEBAR_GROUP_LABEL_BASE_CLASS =
-  "duration-200 flex shrink-0 items-center rounded-md px-1 text-xs font-medium text-sidebar-foreground/75 outline-none ring-sidebar-ring transition-[margin,opa] ease-linear focus-visible:ring-2 [&>svg]:size-4 [&>svg]:shrink-0";
-const SIDEBAR_GROUP_LABEL_COLLAPSED_CLASS =
-  "group-data-[collapsible=icon]:-mt-8 group-data-[collapsible=icon]:opacity-0";
+  "duration-200 flex shrink-0 items-center rounded-md px-1 text-xs font-medium text-sidebar-foreground/75 outline-none ring-sidebar-ring transition-[margin,opa] ease-linear focus-visible:ring-2 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0";
 
 type SidebarMobileWidthStyle = React.CSSProperties & {
   "--sidebar-width-mobile": string;
@@ -52,6 +57,8 @@ type SidebarInsetSwipeSession = {
   velocityX: number;
   isDragging: boolean;
   selectionRoot: Element | null;
+  startTarget: Element | null;
+  canPreventDefault: boolean;
 };
 
 const sidebarMobileWidthStyle: SidebarMobileWidthStyle = {
@@ -63,7 +70,7 @@ function getSidebarMobilePanelWidth(): number {
     return 320;
   }
 
-  return Math.min(window.innerWidth * 0.9, 320);
+  return Math.min(window.innerWidth * SIDEBAR_MOBILE_VIEWPORT_FRACTION, 320);
 }
 
 function clampSidebarMobileSwipeProgress(value: number): number {
@@ -73,30 +80,23 @@ function clampSidebarMobileSwipeProgress(value: number): number {
 function getSidebarMobileMotionNodes(): {
   panel: HTMLElement | null;
   backdrop: HTMLElement | null;
+  inset: HTMLElement | null;
 } {
   if (typeof document === "undefined") {
-    return { panel: null, backdrop: null };
+    return { panel: null, backdrop: null, inset: null };
   }
 
   const panel = document.querySelector(
     '[data-sidebar="panel"][data-vaul-drawer-direction]',
   );
   const backdrop = document.querySelector("[data-sidebar-mobile-backdrop]");
+  const inset = document.querySelector('[data-sidebar="inset"]');
 
   return {
     panel: panel instanceof HTMLElement ? panel : null,
     backdrop: backdrop instanceof HTMLElement ? backdrop : null,
+    inset: inset instanceof HTMLElement ? inset : null,
   };
-}
-
-function getSidebarMobilePanelTransform(
-  progress: number,
-  side: "left" | "right",
-): string {
-  const hiddenPercent = (1 - progress) * 100;
-  return side === "left"
-    ? `translate3d(-${hiddenPercent}%, 0, 0)`
-    : `translate3d(${hiddenPercent}%, 0, 0)`;
 }
 
 function applySidebarMobileDragStyles({
@@ -106,45 +106,54 @@ function applySidebarMobileDragStyles({
   progress: number;
   settling: boolean;
 }) {
-  const { panel, backdrop } = getSidebarMobileMotionNodes();
-  const side = panel?.dataset.side === "right" ? "right" : "left";
+  const { panel, backdrop, inset } = getSidebarMobileMotionNodes();
+  const translate = `${getSidebarMobilePanelWidth() * progress}px`;
 
-  if (panel !== null) {
-    panel.setAttribute("data-vaul-animate", "false");
-    panel.style.transform = getSidebarMobilePanelTransform(progress, side);
-    panel.style.transition = settling
-      ? SIDEBAR_MOBILE_PANEL_SETTLE_TRANSITION
+  panel?.setAttribute("data-vaul-animate", "false");
+
+  if (inset !== null) {
+    inset.setAttribute("data-vaul-animate", "false");
+    inset.style.translate = translate;
+    inset.style.transition = settling
+      ? SIDEBAR_MOBILE_SHELF_SETTLE_TRANSITION
       : "none";
   }
 
   if (backdrop !== null) {
     backdrop.setAttribute("data-vaul-animate", "false");
+    backdrop.style.translate = translate;
     backdrop.style.opacity = String(progress);
     backdrop.style.transition = settling
-      ? SIDEBAR_MOBILE_BACKDROP_SETTLE_TRANSITION
+      ? SIDEBAR_MOBILE_SHELF_BACKDROP_SETTLE_TRANSITION
       : "none";
+    backdrop.style.pointerEvents = progress > 0 ? "auto" : "";
   }
 }
 
 function clearSidebarMobileDragAttributes() {
-  const { panel, backdrop } = getSidebarMobileMotionNodes();
+  const { panel, backdrop, inset } = getSidebarMobileMotionNodes();
   panel?.removeAttribute("data-vaul-animate");
   backdrop?.removeAttribute("data-vaul-animate");
+  inset?.removeAttribute("data-vaul-animate");
 }
 
 function clearSidebarMobileDragStyles() {
-  const { panel, backdrop } = getSidebarMobileMotionNodes();
+  const { panel, backdrop, inset } = getSidebarMobileMotionNodes();
 
-  if (panel !== null) {
-    panel.removeAttribute("data-vaul-animate");
-    panel.style.transform = "";
-    panel.style.transition = "";
+  panel?.removeAttribute("data-vaul-animate");
+
+  if (inset !== null) {
+    inset.removeAttribute("data-vaul-animate");
+    inset.style.translate = "";
+    inset.style.transition = "";
   }
 
   if (backdrop !== null) {
     backdrop.removeAttribute("data-vaul-animate");
+    backdrop.style.translate = "";
     backdrop.style.opacity = "";
     backdrop.style.transition = "";
+    backdrop.style.pointerEvents = "";
   }
 }
 
@@ -154,12 +163,16 @@ function createSidebarInsetSwipeSession({
   startX,
   startY,
   selectionRoot,
+  startTarget,
+  canPreventDefault,
 }: {
   kind: "pointer" | "touch";
   id: number;
   startX: number;
   startY: number;
   selectionRoot: Element | null;
+  startTarget: Element | null;
+  canPreventDefault: boolean;
 }): SidebarInsetSwipeSession {
   const nowMs = Date.now();
   return {
@@ -174,7 +187,16 @@ function createSidebarInsetSwipeSession({
     velocityX: 0,
     isDragging: false,
     selectionRoot,
+    startTarget,
+    canPreventDefault,
   };
+}
+
+function isSidebarSwipeEdgeZoneTouch(clientX: number): boolean {
+  return (
+    clientX >= SIDEBAR_MOBILE_SWIPE_BROWSER_EDGE_GUARD_PX &&
+    clientX < SIDEBAR_MOBILE_SWIPE_OPEN_EDGE_ZONE_PX
+  );
 }
 
 function shouldOpenSidebarMobileSwipe(
@@ -185,24 +207,6 @@ function shouldOpenSidebarMobileSwipe(
     (session.lastProgress >= SIDEBAR_MOBILE_SWIPE_OPEN_FLING_MIN_RATIO &&
       session.velocityX >= SIDEBAR_MOBILE_SWIPE_OPEN_FLING_VELOCITY_PX_PER_SEC)
   );
-}
-
-function isHorizontallyScrollableElement(element: Element): boolean {
-  const view = element.ownerDocument.defaultView;
-  if (view === null || !(element instanceof view.HTMLElement)) {
-    return false;
-  }
-
-  const overflowX = view.getComputedStyle(element).overflowX;
-  if (
-    overflowX !== "auto" &&
-    overflowX !== "scroll" &&
-    overflowX !== "overlay"
-  ) {
-    return false;
-  }
-
-  return element.scrollWidth > element.clientWidth + 1;
 }
 
 function isInsideHorizontalScrollRegion(target: Element): boolean {
@@ -230,18 +234,6 @@ function getSidebarSwipeSelectionRoot(
     : null;
 }
 
-function hasExpandedTextSelectionWithin(root: Element): boolean {
-  const selection = root.ownerDocument.getSelection();
-  if (selection === null || selection.isCollapsed) {
-    return false;
-  }
-
-  return (
-    (selection.anchorNode !== null && root.contains(selection.anchorNode)) ||
-    (selection.focusNode !== null && root.contains(selection.focusNode))
-  );
-}
-
 function shouldIgnoreSidebarSwipeTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) {
     return false;
@@ -267,14 +259,7 @@ function shouldIgnoreSidebarSwipeTarget(target: EventTarget | null): boolean {
   }
 
   const selectionRoot = getSidebarSwipeSelectionRoot(target);
-  if (
-    selectionRoot !== null &&
-    hasExpandedTextSelectionWithin(selectionRoot)
-  ) {
-    return true;
-  }
-
-  return isInsideHorizontalScrollRegion(target);
+  return selectionRoot !== null && hasTextSelectionWithin(selectionRoot);
 }
 
 function isSidebarInsetSwipeTarget(target: EventTarget | null): boolean {
@@ -287,8 +272,6 @@ function isSidebarInsetSwipeTarget(target: EventTarget | null): boolean {
     target === ownerDocument.body || target === ownerDocument.documentElement;
   if (
     isDocumentRootTarget &&
-    // Radix keeps modal content mounted while closing. During that short window
-    // outside pointer blocking can make fast follow-up touches target html/body.
     ownerDocument.querySelector(
       '[data-sidebar="panel"][data-state="closed"]',
     ) !== null
@@ -303,27 +286,66 @@ function isSidebarInsetSwipeTarget(target: EventTarget | null): boolean {
   );
 }
 
-function getTouchByIdentifier(
-  touches: TouchList,
-  identifier: number,
-): Touch | null {
-  for (let index = 0; index < touches.length; index += 1) {
-    const touch = touches.item(index);
-    if (touch?.identifier === identifier) {
-      return touch;
-    }
-  }
-  return null;
-}
-
 function getTrackedSwipeTouch(
   event: TouchEvent,
   identifier: number,
 ): Touch | null {
   return (
-    getTouchByIdentifier(event.touches, identifier) ??
-    getTouchByIdentifier(event.changedTouches, identifier)
+    findTouchById(event.touches, identifier) ??
+    findTouchById(event.changedTouches, identifier)
   );
+}
+
+function scheduleSidebarMobileRealization(realize: () => void): () => void {
+  let settled = false;
+  let idleHandle: number | null = null;
+  let firstFrame: number | null = null;
+  let secondFrame: number | null = null;
+  const cancel = () => {
+    if (idleHandle !== null) {
+      window.cancelIdleCallback(idleHandle);
+      idleHandle = null;
+    }
+    if (firstFrame !== null) {
+      window.cancelAnimationFrame(firstFrame);
+      firstFrame = null;
+    }
+    if (secondFrame !== null) {
+      window.cancelAnimationFrame(secondFrame);
+      secondFrame = null;
+    }
+    window.clearTimeout(timeout);
+  };
+  const run = () => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    cancel();
+    realize();
+  };
+  const timeout = window.setTimeout(run, SIDEBAR_MOBILE_REALIZE_TIMEOUT_MS);
+  if (typeof window.requestIdleCallback === "function") {
+    idleHandle = window.requestIdleCallback(
+      () => {
+        idleHandle = null;
+        run();
+      },
+      { timeout: SIDEBAR_MOBILE_REALIZE_TIMEOUT_MS },
+    );
+  } else {
+    firstFrame = window.requestAnimationFrame(() => {
+      firstFrame = null;
+      secondFrame = window.requestAnimationFrame(() => {
+        secondFrame = null;
+        run();
+      });
+    });
+  }
+  return () => {
+    settled = true;
+    cancel();
+  };
 }
 
 type SidebarContext = {
@@ -332,6 +354,10 @@ type SidebarContext = {
   setOpen: (open: boolean) => void;
   openMobile: boolean;
   setOpenMobile: (open: boolean) => void;
+  openMobileSidebar: () => void;
+  closeMobileSidebar: () => void;
+  isMobileSidebarClosing: boolean;
+  isMobileSidebarRealized: boolean;
   suppressMobileOpenAnimation: boolean;
   setSuppressMobileOpenAnimation: (suppress: boolean) => void;
   suppressMobileCloseAnimation: boolean;
@@ -342,6 +368,17 @@ type SidebarContext = {
 
 const SidebarContext = React.createContext<SidebarContext | null>(null);
 
+const SidebarWidthContext = React.createContext<string>(SIDEBAR_WIDTH);
+
+const SidebarShowingContext = React.createContext<boolean | null>(null);
+
+const SidebarContentElementContext =
+  React.createContext<React.RefObject<HTMLDivElement | null> | null>(null);
+
+function useSidebarContentElementRef() {
+  return React.useContext(SidebarContentElementContext);
+}
+
 function useSidebar() {
   const context = React.useContext(SidebarContext);
   if (!context) {
@@ -351,30 +388,23 @@ function useSidebar() {
   return context;
 }
 
-function useIsSidebarShowing() {
-  const { state, isCompactViewport, openMobile } = useSidebar();
-  return isCompactViewport ? openMobile : state === "expanded";
-}
-
-function useOptionalIsSidebarShowing() {
-  const context = React.useContext(SidebarContext);
-  if (context === null) {
-    return null;
+function useIsSidebarShowing(): boolean {
+  const isShowing = React.useContext(SidebarShowingContext);
+  if (isShowing === null) {
+    throw new Error(
+      "useIsSidebarShowing must be used within a SidebarProvider.",
+    );
   }
-  return context.isCompactViewport
-    ? context.openMobile
-    : context.state === "expanded";
+  return isShowing;
 }
 
-/**
- * Stable callback that closes the mobile sidebar drawer. Every navigation
- * triggered from inside the sidebar must call this so the destination view is
- * revealed on compact viewports; on wider viewports the drawer state is
- * already closed and the call is a no-op.
- */
+function useOptionalIsSidebarShowing(): boolean | null {
+  return React.useContext(SidebarShowingContext);
+}
+
 function useCloseMobileSidebar() {
-  const { setOpenMobile } = useSidebar();
-  return React.useCallback(() => setOpenMobile(false), [setOpenMobile]);
+  const { closeMobileSidebar } = useSidebar();
+  return closeMobileSidebar;
 }
 
 const SidebarProvider = React.forwardRef<
@@ -383,6 +413,7 @@ const SidebarProvider = React.forwardRef<
     defaultOpen?: boolean;
     open?: boolean;
     onOpenChange?: (open: boolean) => void;
+    width?: string;
   }
 >(
   (
@@ -390,6 +421,7 @@ const SidebarProvider = React.forwardRef<
       defaultOpen = true,
       open: openProp,
       onOpenChange: setOpenProp,
+      width = SIDEBAR_WIDTH,
       className,
       style,
       children,
@@ -403,6 +435,91 @@ const SidebarProvider = React.forwardRef<
       React.useState(false);
     const [suppressMobileCloseAnimation, setSuppressMobileCloseAnimation] =
       React.useState(false);
+    const [isMobileSidebarClosing, setIsMobileSidebarClosing] =
+      React.useState(false);
+    const [hasRealizedMobileSidebar, setHasRealizedMobileSidebar] =
+      React.useState(false);
+    const realizeMobileSidebar = React.useCallback(() => {
+      setHasRealizedMobileSidebar(true);
+    }, []);
+    const mobileSettleTimeoutRef = React.useRef<number | null>(null);
+
+    const clearMobileSettleTimeout = React.useCallback(() => {
+      if (mobileSettleTimeoutRef.current !== null) {
+        window.clearTimeout(mobileSettleTimeoutRef.current);
+        mobileSettleTimeoutRef.current = null;
+      }
+    }, []);
+
+    const openMobileRef = React.useRef(openMobile);
+    React.useEffect(() => {
+      openMobileRef.current = openMobile;
+    }, [openMobile]);
+
+    React.useEffect(() => {
+      setCompactSidebarDrawerShowing(isCompactViewport && openMobile);
+      return () => {
+        setCompactSidebarDrawerShowing(false);
+      };
+    }, [isCompactViewport, openMobile]);
+
+    const closeMobileSidebar = React.useCallback(() => {
+      if (!openMobileRef.current || mobileSettleTimeoutRef.current !== null) {
+        return;
+      }
+
+      setIsMobileSidebarClosing(true);
+      applySidebarMobileDragStyles({ progress: 0, settling: true });
+      mobileSettleTimeoutRef.current = window.setTimeout(() => {
+        mobileSettleTimeoutRef.current = null;
+        flushSync(() => {
+          setSuppressMobileOpenAnimation(false);
+          setSuppressMobileCloseAnimation(true);
+          setIsMobileSidebarClosing(false);
+          setOpenMobile(false);
+        });
+        clearSidebarMobileDragAttributes();
+      }, SIDEBAR_MOBILE_DRAG_SETTLE_MS);
+    }, []);
+
+    const openMobileSidebar = React.useCallback(() => {
+      if (openMobileRef.current || mobileSettleTimeoutRef.current !== null) {
+        return;
+      }
+
+      React.startTransition(() => {
+        realizeMobileSidebar();
+      });
+      applySidebarMobileDragStyles({ progress: 1, settling: true });
+      mobileSettleTimeoutRef.current = window.setTimeout(() => {
+        mobileSettleTimeoutRef.current = null;
+        flushSync(() => {
+          setSuppressMobileOpenAnimation(true);
+          setSuppressMobileCloseAnimation(false);
+          setOpenMobile(true);
+        });
+        clearSidebarMobileDragAttributes();
+      }, SIDEBAR_MOBILE_DRAG_SETTLE_MS);
+    }, [realizeMobileSidebar]);
+
+    React.useEffect(
+      () => () => {
+        clearMobileSettleTimeout();
+      },
+      [clearMobileSettleTimeout],
+    );
+
+    if (isCompactViewport && openMobile && !hasRealizedMobileSidebar) {
+      setHasRealizedMobileSidebar(true);
+    }
+    const isMobileSidebarRealized =
+      isCompactViewport && hasRealizedMobileSidebar;
+    React.useEffect(() => {
+      if (!isCompactViewport || hasRealizedMobileSidebar) {
+        return;
+      }
+      return scheduleSidebarMobileRealization(realizeMobileSidebar);
+    }, [hasRealizedMobileSidebar, isCompactViewport, realizeMobileSidebar]);
 
     React.useEffect(() => {
       if (openMobile) {
@@ -426,15 +543,24 @@ const SidebarProvider = React.forwardRef<
       [setOpenProp, open],
     );
 
-    // Helper to toggle the sidebar.
     const toggleSidebar = React.useCallback(() => {
-      return isCompactViewport
-        ? setOpenMobile((open) => !open)
-        : setOpen((open) => !open);
-    }, [isCompactViewport, setOpen, setOpenMobile]);
+      if (!isCompactViewport) {
+        setOpen((open) => !open);
+        return;
+      }
+      if (openMobile) {
+        closeMobileSidebar();
+        return;
+      }
+      openMobileSidebar();
+    }, [
+      closeMobileSidebar,
+      isCompactViewport,
+      openMobile,
+      openMobileSidebar,
+      setOpen,
+    ]);
 
-    // We add a state so that we can do data-state="expanded" or "collapsed".
-    // This makes it easier to style the sidebar with Tailwind classes.
     const state = open ? "expanded" : "collapsed";
 
     const contextValue = React.useMemo<SidebarContext>(
@@ -445,6 +571,10 @@ const SidebarProvider = React.forwardRef<
         isCompactViewport,
         openMobile,
         setOpenMobile,
+        openMobileSidebar,
+        closeMobileSidebar,
+        isMobileSidebarClosing,
+        isMobileSidebarRealized,
         suppressMobileOpenAnimation,
         setSuppressMobileOpenAnimation,
         suppressMobileCloseAnimation,
@@ -458,6 +588,10 @@ const SidebarProvider = React.forwardRef<
         isCompactViewport,
         openMobile,
         setOpenMobile,
+        openMobileSidebar,
+        closeMobileSidebar,
+        isMobileSidebarClosing,
+        isMobileSidebarRealized,
         suppressMobileOpenAnimation,
         setSuppressMobileOpenAnimation,
         suppressMobileCloseAnimation,
@@ -466,72 +600,53 @@ const SidebarProvider = React.forwardRef<
       ],
     );
 
+    const isSidebarShowing = isCompactViewport ? openMobile : open;
+
     return (
       <SidebarContext.Provider value={contextValue}>
-        {/* Match the agent message action bar's tooltip timing (300ms open
-            delay + Radix's default skip window) so sidebar icon tooltips feel
-            the same instead of flashing instantly on hover. disableHoverableContent
-            dismisses the tooltip the moment the pointer leaves the trigger, so it
-            never lingers/floats while the mouse moves on. */}
-        <TooltipProvider delayDuration={300} disableHoverableContent>
-          <div
-            style={
-              {
-                "--sidebar-width": SIDEBAR_WIDTH,
-                "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
-                ...style,
-              } as React.CSSProperties
-            }
-            className={cn(
-              // Fill the shell root (html/body/#root are height:100%) instead of
-              // re-measuring the viewport. On iOS standalone, viewport units and
-              // the safe-area insets disagree, and app.css clips the difference
-              // into an unreachable band at the bottom of the screen.
-              "group/sidebar-wrapper flex h-full min-h-0 w-full has-[[data-variant=inset]]:bg-sidebar",
-              className,
-            )}
-            ref={ref}
-            {...props}
-          >
-            {children}
-          </div>
-        </TooltipProvider>
+        <SidebarShowingContext.Provider value={isSidebarShowing}>
+          <SidebarWidthContext.Provider value={width}>
+            {}
+            <div
+              style={
+                {
+                  ...sidebarMobileWidthStyle,
+                  ...style,
+                } as React.CSSProperties
+              }
+              className={cn(
+                "group/sidebar-wrapper flex h-full min-h-0 w-full max-md:overflow-clip",
+                className,
+              )}
+              ref={ref}
+              {...props}
+            >
+              {children}
+            </div>
+          </SidebarWidthContext.Provider>
+        </SidebarShowingContext.Provider>
       </SidebarContext.Provider>
     );
   },
 );
 SidebarProvider.displayName = "SidebarProvider";
 
-const Sidebar = React.forwardRef<
-  HTMLDivElement,
-  React.ComponentProps<"div"> & {
-    side?: "left" | "right";
-    variant?: "sidebar" | "floating" | "inset";
-    collapsible?: "offcanvas" | "icon" | "none";
-  }
->(
-  (
-    {
-      side = "left",
-      variant = "sidebar",
-      collapsible = "offcanvas",
-      className,
-      style,
-      children,
-      ...props
-    },
-    ref,
-  ) => {
+const Sidebar = React.forwardRef<HTMLDivElement, React.ComponentProps<"div">>(
+  ({ className, style, children, ...props }, ref) => {
     const {
       isCompactViewport,
       state,
       openMobile,
       setOpenMobile,
+      closeMobileSidebar,
+      isMobileSidebarRealized,
       suppressMobileOpenAnimation,
       setSuppressMobileOpenAnimation,
       suppressMobileCloseAnimation,
       setSuppressMobileCloseAnimation,
     } = useSidebar();
+    const width = React.useContext(SidebarWidthContext);
+    const widthStyle = { "--sidebar-width": width } as React.CSSProperties;
     const handleOpenMobileChange = React.useCallback(
       (nextOpen: boolean) => {
         if (nextOpen) {
@@ -549,27 +664,13 @@ const Sidebar = React.forwardRef<
     );
     const shouldSuppressMobileCloseAnimation =
       !openMobile && suppressMobileCloseAnimation;
-    const mobilePanelMotionStyle = React.useMemo<
-      React.CSSProperties | undefined
-    >(() => {
-      if (shouldSuppressMobileCloseAnimation) {
-        return {
-          transform:
-            side === "left"
-              ? "translate3d(-100%, 0, 0)"
-              : "translate3d(100%, 0, 0)",
-          transition: "none",
-        };
-      }
-
-      return undefined;
-    }, [shouldSuppressMobileCloseAnimation, side]);
     const mobileBackdropStyle = React.useMemo<
       React.CSSProperties | undefined
     >(() => {
       if (shouldSuppressMobileCloseAnimation) {
         return {
           opacity: 0,
+          translate: "0px",
           pointerEvents: "none",
           transition: "none",
         };
@@ -578,88 +679,21 @@ const Sidebar = React.forwardRef<
       return undefined;
     }, [shouldSuppressMobileCloseAnimation]);
 
-    if (collapsible === "none") {
+    if (isCompactViewport) {
       return (
-        <div
-          className={cn(
-            "flex h-full w-(--sidebar-width) flex-col bg-sidebar text-sidebar-foreground",
-            className,
-          )}
+        <SidebarMobilePanel
           ref={ref}
+          open={openMobile}
+          onOpenChange={handleOpenMobileChange}
+          onDismiss={closeMobileSidebar}
+          suppressOpenAnimation={suppressMobileOpenAnimation}
+          backdropStyle={mobileBackdropStyle}
+          className={className}
           style={style}
           {...props}
         >
-          {children}
-        </div>
-      );
-    }
-
-    if (isCompactViewport) {
-      return (
-        <DrawerPrimitive.Root
-          open={openMobile}
-          onOpenChange={handleOpenMobileChange}
-          direction={side}
-          closeThreshold={0.25}
-          dismissible
-          modal
-          shouldScaleBackground={false}
-        >
-          <DrawerPrimitive.Portal>
-            <DrawerPrimitive.Overlay
-              data-sidebar-mobile-backdrop=""
-              data-testid="sidebar-mobile-backdrop"
-              data-sidebar-suppress-open-animation={
-                suppressMobileOpenAnimation ? "true" : undefined
-              }
-              className="fixed inset-0 z-40 bg-black/80 data-[state=closed]:pointer-events-none [&[data-sidebar-suppress-open-animation=true][data-state=open]]:![animation:none]"
-              style={mobileBackdropStyle}
-            />
-            <DrawerPrimitive.Content
-              ref={ref}
-              data-sidebar="panel"
-              data-sidebar-state={openMobile ? "expanded" : "collapsed"}
-              data-collapsible=""
-              data-variant={variant}
-              data-side={side}
-              data-sidebar-suppress-open-animation={
-                suppressMobileOpenAnimation ? "true" : undefined
-              }
-              className={cn(
-                // Fixed: a percentage height would resolve against the short
-                // initial containing block, so it reads the shell unit directly.
-                "group fixed inset-y-0 z-40 flex h-(--bb-shell-height) w-(--sidebar-width-mobile) flex-col bg-sidebar text-sidebar-foreground outline-none",
-                "[&[data-sidebar-suppress-open-animation=true][data-state=open]]:![animation:none]",
-                side === "left" ? "left-0" : "right-0",
-                variant === "floating" || variant === "inset"
-                  ? "p-2"
-                  : "border-border-seam data-[vaul-drawer-direction=left]:border-r data-[vaul-drawer-direction=right]:border-l",
-                className,
-              )}
-              style={
-                {
-                  ...sidebarMobileWidthStyle,
-                  ...style,
-                  ...mobilePanelMotionStyle,
-                } as SidebarMobileWidthStyle
-              }
-              {...props}
-            >
-              <DrawerPrimitive.Title className="sr-only">
-                Sidebar
-              </DrawerPrimitive.Title>
-              <DrawerPrimitive.Description className="sr-only">
-                Application navigation
-              </DrawerPrimitive.Description>
-              <div
-                data-sidebar="sidebar"
-                className="flex h-full w-full flex-col bg-sidebar pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:border-sidebar-border group-data-[variant=floating]:shadow"
-              >
-                {children}
-              </div>
-            </DrawerPrimitive.Content>
-          </DrawerPrimitive.Portal>
-        </DrawerPrimitive.Root>
+          {isMobileSidebarRealized ? children : null}
+        </SidebarMobilePanel>
       );
     }
 
@@ -668,43 +702,34 @@ const Sidebar = React.forwardRef<
         ref={ref}
         className="group peer text-sidebar-foreground"
         data-state={state}
-        data-collapsible={state === "collapsed" ? collapsible : ""}
-        data-variant={variant}
-        data-side={side}
+        data-collapsible={state === "collapsed" ? "offcanvas" : ""}
+        data-variant="sidebar"
+        data-side="left"
       >
-        {/* This is what handles the sidebar gap on desktop */}
+        {}
         <div
           data-sidebar="gap"
+          style={widthStyle}
           className={cn(
             "relative hidden h-full w-(--sidebar-width) bg-transparent transition-[width] duration-200 ease-linear md:block",
             "group-data-[collapsible=offcanvas]:w-0",
-            "group-data-[side=right]:rotate-180",
-            variant === "floating" || variant === "inset"
-              ? "group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)_+_theme(spacing.4))]"
-              : "group-data-[collapsible=icon]:w-(--sidebar-width-icon)",
           )}
         />
         <div
           data-sidebar="panel"
           className={cn(
-            // Fixed: a percentage height would resolve against the short
-            // initial containing block, so it reads the shell unit directly.
-            "fixed inset-y-0 z-10 flex h-(--bb-shell-height) w-(--sidebar-width) flex-col bg-sidebar text-sidebar-foreground transition-[left,right,width] duration-200 ease-linear",
-            side === "left"
-              ? "left-0 group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]"
-              : "right-0 group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]",
-            // Adjust the padding for floating and inset variants.
-            variant === "floating" || variant === "inset"
-              ? "p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)_+_theme(spacing.4)_+2px)]"
-              : "group-data-[collapsible=icon]:w-(--sidebar-width-icon) border-border-seam group-data-[side=left]:border-r group-data-[side=right]:border-l",
+            "fixed inset-y-0 z-10 flex h-(--bb-shell-height) w-(--sidebar-width) select-none flex-col bg-sidebar text-sidebar-foreground [transition:left_200ms_linear,right_200ms_linear,width_200ms_linear,visibility_0s_linear_0s]",
+            "group-data-[collapsible=offcanvas]:invisible group-data-[collapsible=offcanvas]:[transition:left_200ms_linear,right_200ms_linear,width_200ms_linear,visibility_0s_linear_200ms]",
+            "left-0 group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]",
+            "border-border-seam group-data-[side=left]:border-r",
             className,
           )}
-          style={style}
+          style={{ ...widthStyle, ...style }}
           {...props}
         >
           <div
             data-sidebar="sidebar"
-            className="flex h-full w-full flex-col bg-sidebar group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:border-sidebar-border group-data-[variant=floating]:shadow"
+            className="flex h-full w-full flex-col bg-sidebar pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
           >
             {children}
           </div>
@@ -714,6 +739,244 @@ const Sidebar = React.forwardRef<
   },
 );
 Sidebar.displayName = "Sidebar";
+
+interface SidebarMobilePanelProps extends React.ComponentProps<"div"> {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onDismiss: () => void;
+  suppressOpenAnimation: boolean;
+  backdropStyle?: React.CSSProperties;
+}
+
+const SIDEBAR_MOBILE_TAB_STOP_SELECTOR = [
+  "a[href]",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function getSidebarMobileTabStops(panel: HTMLElement): HTMLElement[] {
+  const doc = panel.ownerDocument;
+  const triggerStops = Array.from(
+    doc.querySelectorAll('[data-sidebar="trigger"]'),
+  ).filter((element) => !panel.contains(element));
+  const panelStops = Array.from(
+    panel.querySelectorAll(SIDEBAR_MOBILE_TAB_STOP_SELECTOR),
+  );
+  return [...triggerStops, ...panelStops].filter(
+    (element): element is HTMLElement =>
+      element instanceof HTMLElement &&
+      !element.matches(":disabled") &&
+      !element.hasAttribute("hidden") &&
+      element.getAttribute("aria-hidden") !== "true" &&
+      element.closest("[inert]") === null,
+  );
+}
+
+const SidebarMobilePanel = React.forwardRef<
+  HTMLDivElement,
+  SidebarMobilePanelProps
+>(
+  (
+    {
+      open,
+      onOpenChange,
+      onDismiss,
+      suppressOpenAnimation,
+      backdropStyle,
+      className,
+      style,
+      children,
+      onPointerDown,
+      onTouchStart,
+      ...props
+    },
+    ref,
+  ) => {
+    const panelRef = React.useRef<HTMLDivElement | null>(null);
+    const backdropRef = React.useRef<HTMLDivElement | null>(null);
+    const setPanelRef = React.useCallback(
+      (node: HTMLDivElement | null) => {
+        panelRef.current = node;
+        if (typeof ref === "function") {
+          ref(node);
+        } else if (ref) {
+          ref.current = node;
+        }
+      },
+      [ref],
+    );
+
+    React.useEffect(() => {
+      if (!open) {
+        return;
+      }
+
+      const previouslyFocused =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const shouldMoveFocus =
+        previouslyFocused?.matches('[data-sidebar="trigger"]:focus-visible') ??
+        false;
+      if (shouldMoveFocus) {
+        panelRef.current?.focus({ preventScroll: true });
+      }
+
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.defaultPrevented) {
+          return;
+        }
+        if (event.key === "Escape") {
+          onDismiss();
+          return;
+        }
+        if (event.key !== "Tab") {
+          return;
+        }
+        const panel = panelRef.current;
+        const shell = panel?.parentElement ?? null;
+        if (panel === null || shell === null) {
+          return;
+        }
+        const doc = panel.ownerDocument;
+        const active = doc.activeElement;
+        if (active !== null && active !== doc.body && !shell.contains(active)) {
+          return;
+        }
+        const stops = getSidebarMobileTabStops(panel);
+        if (stops.length === 0) {
+          return;
+        }
+        event.preventDefault();
+        const direction = event.shiftKey ? -1 : 1;
+        const activeIndex =
+          active instanceof HTMLElement ? stops.indexOf(active) : -1;
+        for (let step = 1; step <= stops.length; step += 1) {
+          const nextIndex =
+            activeIndex === -1
+              ? event.shiftKey
+                ? stops.length - step
+                : step - 1
+              : (((activeIndex + direction * step) % stops.length) +
+                  stops.length) %
+                stops.length;
+          const candidate = stops[nextIndex];
+          candidate?.focus({ preventScroll: true });
+          if (doc.activeElement === candidate) {
+            return;
+          }
+        }
+      };
+      window.addEventListener("keydown", handleKeyDown);
+
+      return () => {
+        window.removeEventListener("keydown", handleKeyDown);
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          panelRef.current?.contains(active)
+        ) {
+          active.blur();
+          if (shouldMoveFocus) {
+            previouslyFocused?.focus({ preventScroll: true });
+          }
+        }
+      };
+    }, [open, onDismiss]);
+
+    const { beginPointerDrag, beginTouchDrag } = useHorizontalDismissDrag({
+      direction: "left",
+      dismissTiming: "settled",
+      enabled: open,
+      getWidth: getSidebarMobilePanelWidth,
+      onClear: clearSidebarMobileDragStyles,
+      onDismiss: () => onOpenChange(false),
+      onProgress: ({ progress, settling }) => {
+        applySidebarMobileDragStyles({ progress, settling });
+      },
+      resetKey: open ? "open" : "closed",
+      suppressClick: true,
+    });
+
+    const beginPanelPointerDrag = (
+      event: React.PointerEvent<HTMLDivElement>,
+    ) => {
+      onPointerDown?.(event);
+      beginPointerDrag(event);
+    };
+
+    const beginPanelTouchDrag = (event: React.TouchEvent<HTMLDivElement>) => {
+      onTouchStart?.(event);
+      beginTouchDrag(event);
+    };
+
+    const suppressedOpenTransitionStyle =
+      open && suppressOpenAnimation
+        ? ({ transition: "none" } satisfies React.CSSProperties)
+        : undefined;
+
+    return (
+      <>
+        <div
+          ref={backdropRef}
+          data-sidebar-mobile-backdrop=""
+          data-testid="sidebar-mobile-backdrop"
+          data-state={open ? "open" : "closed"}
+          className={cn(
+            "fixed inset-0 z-40 bg-transparent will-change-[opacity,translate]",
+            "data-[state=open]:translate-x-(--sidebar-width-mobile)",
+            SIDEBAR_MOBILE_BACKDROP_TRANSITION_CLASS,
+            "data-[state=closed]:pointer-events-none data-[state=closed]:opacity-0",
+          )}
+          style={{ ...suppressedOpenTransitionStyle, ...backdropStyle }}
+          onClick={onDismiss}
+          onPointerDown={beginPointerDrag}
+          onTouchStart={beginTouchDrag}
+        />
+        <div
+          ref={setPanelRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sidebar"
+          tabIndex={-1}
+          inert={!open}
+          data-sidebar="panel"
+          data-sidebar-state={open ? "expanded" : "collapsed"}
+          data-state={open ? "open" : "closed"}
+          data-collapsible=""
+          data-variant="sidebar"
+          data-side="left"
+          data-vaul-drawer-direction="left"
+          className={cn(
+            "group fixed inset-y-0 left-0 z-0 flex h-(--bb-shell-height) w-(--sidebar-width-mobile) touch-pan-y select-none flex-col bg-sidebar text-sidebar-foreground outline-none",
+            "border-border-seam data-[side=left]:border-r",
+            className,
+          )}
+          style={
+            {
+              ...sidebarMobileWidthStyle,
+              ...style,
+            } as SidebarMobileWidthStyle
+          }
+          onPointerDown={beginPanelPointerDrag}
+          onTouchStart={beginPanelTouchDrag}
+          {...props}
+        >
+          <div
+            data-sidebar="sidebar"
+            className="flex h-full w-full flex-col bg-sidebar pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)]"
+          >
+            {children}
+          </div>
+        </div>
+      </>
+    );
+  },
+);
+SidebarMobilePanel.displayName = "SidebarMobilePanel";
 
 const SidebarTrigger = React.forwardRef<
   React.ComponentRef<typeof Button>,
@@ -727,7 +990,11 @@ const SidebarTrigger = React.forwardRef<
       data-sidebar="trigger"
       variant="ghost"
       size="icon"
-      className={cn(COARSE_POINTER_HEADER_ICON_BUTTON_CLASS, className)}
+      className={cn(
+        COARSE_POINTER_HEADER_ICON_BUTTON_CLASS,
+        "select-none",
+        className,
+      )}
       aria-expanded={ariaExpanded ?? (isCompactViewport ? openMobile : open)}
       onClick={(event) => {
         onClick?.(event);
@@ -750,6 +1017,8 @@ const SidebarInset = React.forwardRef<
     isCompactViewport,
     openMobile,
     setOpenMobile,
+    openMobileSidebar,
+    suppressMobileOpenAnimation,
     setSuppressMobileOpenAnimation,
     setSuppressMobileCloseAnimation,
   } = useSidebar();
@@ -880,6 +1149,16 @@ const SidebarInset = React.forwardRef<
           return;
         }
 
+        if (
+          session.startTarget !== null &&
+          (!session.startTarget.isConnected ||
+            isInsideHorizontalScrollRegion(session.startTarget))
+        ) {
+          clearSidebarMobileDragStyles();
+          clearSwipeSession();
+          return;
+        }
+
         session.isDragging = true;
         clearMobileDragSettleTimeout();
         flushSync(() => {
@@ -889,7 +1168,7 @@ const SidebarInset = React.forwardRef<
         });
       }
 
-      if (event.cancelable) {
+      if (session.canPreventDefault && event.cancelable) {
         event.preventDefault();
       }
 
@@ -1021,20 +1300,17 @@ const SidebarInset = React.forwardRef<
         return;
       }
 
-      const currentSession = swipeSessionRef.current;
-      if (currentSession !== null) {
-        if (currentSession.kind !== "pointer") {
-          return;
-        }
-        clearSwipeSession();
-      }
+      clearSwipeSession();
 
+      const canPreventDefault = isSidebarSwipeEdgeZoneTouch(touch.clientX);
       swipeSessionRef.current = createSidebarInsetSwipeSession({
         kind: "touch",
         id: touch.identifier,
         startX: touch.clientX,
         startY: touch.clientY,
         selectionRoot: getSidebarSwipeSelectionRoot(event.target),
+        startTarget: event.target instanceof Element ? event.target : null,
+        canPreventDefault,
       });
 
       const removeListeners = () => {
@@ -1043,7 +1319,7 @@ const SidebarInset = React.forwardRef<
         window.removeEventListener("touchcancel", handleTouchEnd);
       };
       window.addEventListener("touchmove", handleTouchMove, {
-        passive: false,
+        passive: !canPreventDefault,
       });
       window.addEventListener("touchend", handleTouchEnd);
       window.addEventListener("touchcancel", handleTouchEnd);
@@ -1065,21 +1341,24 @@ const SidebarInset = React.forwardRef<
         !isCompactViewport ||
         openMobile ||
         event.pointerType !== "touch" ||
+        !event.isPrimary ||
         event.button !== 0 ||
         event.clientX < SIDEBAR_MOBILE_SWIPE_BROWSER_EDGE_GUARD_PX ||
-        swipeSessionRef.current !== null ||
         !isSidebarInsetSwipeTarget(event.target) ||
         shouldIgnoreSidebarSwipeTarget(event.target)
       ) {
         return;
       }
 
+      clearSwipeSession();
       swipeSessionRef.current = createSidebarInsetSwipeSession({
         kind: "pointer",
         id: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
         selectionRoot: getSidebarSwipeSelectionRoot(event.target),
+        startTarget: event.target instanceof Element ? event.target : null,
+        canPreventDefault: true,
       });
 
       const removeListeners = () => {
@@ -1094,7 +1373,13 @@ const SidebarInset = React.forwardRef<
       window.addEventListener("pointercancel", handleSwipeEnd);
       removeSwipeListenersRef.current = removeListeners;
     },
-    [handleSwipeEnd, handleSwipeMove, isCompactViewport, openMobile],
+    [
+      clearSwipeSession,
+      handleSwipeEnd,
+      handleSwipeMove,
+      isCompactViewport,
+      openMobile,
+    ],
   );
 
   React.useEffect(() => {
@@ -1103,7 +1388,7 @@ const SidebarInset = React.forwardRef<
       if (
         selectionRoot !== null &&
         selectionRoot !== undefined &&
-        hasExpandedTextSelectionWithin(selectionRoot)
+        hasTextSelectionWithin(selectionRoot)
       ) {
         clearSwipeSession();
       }
@@ -1154,6 +1439,13 @@ const SidebarInset = React.forwardRef<
         return;
       }
 
+      if (
+        event.target instanceof Element &&
+        isInsideHorizontalScrollRegion(event.target)
+      ) {
+        return;
+      }
+
       if (event.cancelable) {
         event.preventDefault();
       }
@@ -1176,9 +1468,9 @@ const SidebarInset = React.forwardRef<
       }
 
       clearWheelSwipe();
-      setOpenMobile(true);
+      openMobileSidebar();
     },
-    [clearWheelSwipe, isCompactViewport, openMobile, setOpenMobile],
+    [clearWheelSwipe, isCompactViewport, openMobile, openMobileSidebar],
   );
 
   React.useEffect(() => {
@@ -1226,13 +1518,33 @@ const SidebarInset = React.forwardRef<
     }
   }, [clearSwipeSession, isCompactViewport, openMobile]);
 
+  const shelfState = isCompactViewport
+    ? openMobile
+      ? "open"
+      : "closed"
+    : undefined;
+  const panelShelfState = usePanelShelfState({
+    isCompactViewport,
+    isSidebarDrawerOpen: openMobile,
+  });
+
   return (
     <main
       ref={ref}
       data-sidebar="inset"
+      data-sidebar-shelf={shelfState}
+      data-panel-shelf={panelShelfState}
+      style={
+        openMobile && suppressMobileOpenAnimation
+          ? { transition: "none" }
+          : undefined
+      }
       className={cn(
-        "relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background",
-        "md:peer-data-[variant=inset]:m-2 md:peer-data-[variant=inset]:ml-0 md:peer-data-[variant=inset]:rounded-xl md:peer-data-[variant=inset]:shadow",
+        "group/page-inset relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background max-md:z-30",
+        SIDEBAR_MOBILE_SHELF_INSET_TRANSITION_CLASS,
+        "data-[sidebar-shelf=open]:translate-x-(--sidebar-width-mobile) data-[sidebar-shelf]:will-change-[translate]",
+        "data-[panel-shelf=shelf]:-translate-x-(--secondary-panel-width-mobile) data-[panel-shelf]:will-change-[translate]",
+        "data-[panel-shelf=full]:-translate-x-full",
         className,
       )}
       {...props}
@@ -1256,33 +1568,49 @@ const SidebarFooter = React.forwardRef<
 });
 SidebarFooter.displayName = "SidebarFooter";
 
+const SIDEBAR_CONTENT_SELECTOR = '[data-sidebar="content"]';
+
 const SidebarContent = React.forwardRef<
   HTMLDivElement,
   React.ComponentProps<"div">
->(({ className, ...props }, ref) => {
+>(({ className, children, ...props }, ref) => {
+  const contentRef = React.useRef<HTMLDivElement | null>(null);
+  const setContentRef = React.useCallback(
+    (node: HTMLDivElement | null) => {
+      contentRef.current = node;
+      if (typeof ref === "function") {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref],
+  );
+
   return (
     <div
-      ref={ref}
+      ref={setContentRef}
       data-sidebar="content"
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=icon]:overflow-hidden",
+        "flex min-h-0 flex-1 flex-col gap-2 overflow-auto bg-sidebar",
         className,
       )}
       {...props}
-    />
+    >
+      <SidebarContentElementContext.Provider value={contentRef}>
+        {children}
+      </SidebarContentElementContext.Provider>
+    </div>
   );
 });
 SidebarContent.displayName = "SidebarContent";
 
-export type SidebarStickyTierKind = "label" | "project" | "parent";
+type SidebarStickyTierKind = "label" | "project" | "parent";
 
 type SidebarStickyStackProps = React.ComponentProps<"div">;
 
 interface SidebarStickyTierProps extends React.ComponentProps<"div"> {
   tier: SidebarStickyTierKind;
-  // Depth among pinned parents (0 = first parent under the project/label).
-  // Drives the CSS pin offset and z-index for the "parent" tier; the other
-  // tiers are singular and ignore it.
   level?: number;
 }
 
@@ -1326,7 +1654,6 @@ const SidebarStickyTier = React.forwardRef<
       data-sidebar-sticky-tier={tier}
       className={cn(
         tier === "label" && SIDEBAR_GROUP_LABEL_BASE_CLASS,
-        tier === "label" && SIDEBAR_GROUP_LABEL_COLLAPSED_CLASS,
         "bg-sidebar",
         className,
       )}
@@ -1337,29 +1664,14 @@ const SidebarStickyTier = React.forwardRef<
 });
 SidebarStickyTier.displayName = "SidebarStickyTier";
 
-interface SidebarStickyGroupProps extends React.ComponentProps<"div"> {
-  asChild?: boolean;
-}
+type SidebarStickyGroupProps = React.ComponentProps<"div">;
 
-/**
- * The containing block for one sticky group: a sticky header tier plus its
- * collapsible body. CSS `position: sticky` only pushes a header out of the way
- * of the next one when each header is constrained by its own containing block —
- * sticky siblings that share a containing block pin at the same offset and
- * overlap instead. Every nesting level (section/label, project, parent thread,
- * worktree) wraps its header + body in one of these so the shove-out behavior
- * is structural, not per-tier boilerplate that a new tier can forget.
- *
- * Pass `asChild` to project the wrapper onto a caller-owned element (e.g. the
- * project tier's `<li>` SidebarMenuItem) instead of emitting a `<div>`.
- */
 const SidebarStickyGroup = React.forwardRef<
   HTMLDivElement,
   SidebarStickyGroupProps
->(({ asChild = false, className, ...props }, ref) => {
-  const Comp = asChild ? Slot : "div";
+>(({ className, ...props }, ref) => {
   return (
-    <Comp
+    <div
       ref={ref}
       data-sidebar-sticky-group=""
       className={cn(className)}
@@ -1409,13 +1721,13 @@ const SidebarMenuItem = React.forwardRef<
 SidebarMenuItem.displayName = "SidebarMenuItem";
 
 const SIDEBAR_MENU_BUTTON_CLASS =
-  "flex h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm outline-none ring-sidebar-ring transition-[width,height,padding] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[state=open]:hover:bg-sidebar-accent data-[state=open]:hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:!size-8 group-data-[collapsible=icon]:!p-2 [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0";
+  "flex h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm outline-none ring-sidebar-ring transition-[width,height,padding] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[state=open]:hover:bg-sidebar-accent data-[state=open]:hover:text-sidebar-accent-foreground [&>span:last-child]:truncate [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0";
 
 const SidebarMenuButton = React.forwardRef<
   HTMLButtonElement,
   React.ComponentProps<"button"> & {
     asChild?: boolean;
-    tooltip?: string | React.ComponentProps<typeof TooltipContent>;
+    tooltip?: React.ComponentProps<typeof TooltipContent>;
   }
 >(({ asChild = false, tooltip, className, ...props }, ref) => {
   const Comp = asChild ? Slot : "button";
@@ -1434,12 +1746,6 @@ const SidebarMenuButton = React.forwardRef<
     return button;
   }
 
-  if (typeof tooltip === "string") {
-    tooltip = {
-      children: tooltip,
-    };
-  }
-
   return (
     <Tooltip>
       <TooltipTrigger asChild>{button}</TooltipTrigger>
@@ -1456,13 +1762,10 @@ SidebarMenuButton.displayName = "SidebarMenuButton";
 
 const SidebarMenuSkeleton = React.forwardRef<
   HTMLDivElement,
-  React.ComponentProps<"div"> & {
-    showIcon?: boolean;
-  }
->(({ className, showIcon = false, ...props }, ref) => {
+  React.ComponentProps<"div">
+>(({ className, ...props }, ref) => {
   const skeletonId = React.useId();
 
-  // Stable varied width between 50 to 90%.
   const width = React.useMemo(() => {
     let hash = 0;
     for (let index = 0; index < skeletonId.length; index += 1) {
@@ -1478,12 +1781,6 @@ const SidebarMenuSkeleton = React.forwardRef<
       className={cn("rounded-md h-8 flex gap-2 px-2 items-center", className)}
       {...props}
     >
-      {showIcon && (
-        <Skeleton
-          className="size-4 rounded-md"
-          data-sidebar="menu-skeleton-icon"
-        />
-      )}
       <Skeleton
         className="h-4 flex-1 max-w-[--skeleton-width]"
         data-sidebar="menu-skeleton-text"
@@ -1499,6 +1796,7 @@ const SidebarMenuSkeleton = React.forwardRef<
 SidebarMenuSkeleton.displayName = "SidebarMenuSkeleton";
 
 export {
+  SIDEBAR_CONTENT_SELECTOR,
   Sidebar,
   SidebarContent,
   SidebarFooter,
@@ -1517,4 +1815,5 @@ export {
   useIsSidebarShowing,
   useOptionalIsSidebarShowing,
   useSidebar,
+  useSidebarContentElementRef,
 };

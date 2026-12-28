@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { ComposerView } from "@bb/plugin-sdk";
+import type { ComposerView } from "@get-bb/plugin-sdk";
 import {
   cleanup,
   fireEvent,
@@ -16,12 +16,16 @@ import {
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import type { PluginComposerPlusMenuContribution } from "@/components/plugin/PluginComposerActions";
-import { emptyPromptDraftState } from "@/lib/prompt-draft";
+import { emptyPromptDraftState } from "@bb/client-core";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
 } from "@/lib/plugin-logos";
-import { PromptBoxActionsMenu } from "./PromptBoxActionsMenu";
+import {
+  CREATE_PLUGIN_PROMPT_ACTION,
+  PromptBoxActionsMenu,
+  withAppPromptActions,
+} from "./PromptBoxActionsMenu";
 
 afterEach(() => {
   cleanup();
@@ -39,10 +43,9 @@ describe("PromptBoxActionsMenu", () => {
     const onAttach = vi.fn();
     render(<PromptBoxActionsMenu onAction={() => {}} onAttach={onAttach} />);
 
-    fireEvent.pointerDown(
-      screen.getByRole("button", { name: "Prompt actions" }),
-      { button: 0 },
-    );
+    const trigger = screen.getByRole("button", { name: "Prompt actions" });
+    expect(trigger.classList).toContain("text-subtle-foreground/75");
+    fireEvent.pointerDown(trigger, { button: 0 });
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Attach files" }),
     );
@@ -50,7 +53,7 @@ describe("PromptBoxActionsMenu", () => {
     expect(onAttach).toHaveBeenCalledOnce();
   });
 
-  it("keeps attachment upload progress visible on the menu trigger", () => {
+  it("keeps the plus menu trigger stable during attachment uploads", () => {
     render(
       <PromptBoxActionsMenu
         isAttaching
@@ -60,7 +63,55 @@ describe("PromptBoxActionsMenu", () => {
     );
 
     const trigger = screen.getByRole("button", { name: "Prompt actions" });
-    expect(trigger.querySelector('[data-icon="Spinner"]')).not.toBeNull();
+    expect(trigger.querySelector('[data-icon="Plus"]')).not.toBeNull();
+    expect(trigger.querySelector('[data-icon="Spinner"]')).toBeNull();
+  });
+
+  it("seeds the composer with the plugin prompt after the provider actions", async () => {
+    const onAction = vi.fn();
+    render(
+      <PromptBoxActionsMenu
+        actions={withAppPromptActions([
+          { kind: "skills", text: "/skills " },
+          { kind: "plan", text: "/plan " },
+        ])}
+        onAction={onAction}
+      />,
+    );
+
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Prompt actions" }),
+      { button: 0 },
+    );
+    const menuItems = await screen.findAllByRole("menuitem");
+    expect(menuItems.map((item) => item.textContent)).toEqual([
+      "Skills",
+      "Plan",
+      "Automation",
+      "Plugin",
+    ]);
+    expect(
+      menuItems.map((item) =>
+        item.querySelector("[data-icon]")?.getAttribute("data-icon"),
+      ),
+    ).toEqual(["Zap", "ListTodo", "Repeat", "Plug02"]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Plugin" }));
+
+    expect(onAction).toHaveBeenCalledWith(CREATE_PLUGIN_PROMPT_ACTION);
+  });
+
+  it("keeps a provider-owned action instead of the app copy", () => {
+    const providerPlugin = { kind: "plugin", text: "/plugin " } as const;
+
+    expect(withAppPromptActions([providerPlugin])).toEqual([
+      providerPlugin,
+      {
+        kind: "automation",
+        command: { trigger: "/", name: "automation", trailingText: " " },
+        text: "/automation ",
+      },
+    ]);
   });
 
   it("restores composer focus after an update-only plugin item", async () => {
@@ -74,14 +125,15 @@ describe("PromptBoxActionsMenu", () => {
     const setDraft = vi.fn();
     const host: PluginComposerHost = {
       scope: view.scope,
-      draft,
       textEffectKey: "plus-menu-update-test",
       getCurrent: () => draft,
+      subscribeDraft: () => () => {},
       setDraft,
       focus: () => document.getElementById("composer-focus-target")?.focus(),
     };
     const pluginItems: readonly PluginComposerPlusMenuContribution[] = [
       {
+        key: "update-plugin/1/tools/update",
         pluginId: "update-plugin",
         customizationId: "tools",
         generation: 1,
@@ -123,7 +175,7 @@ describe("PromptBoxActionsMenu", () => {
     });
   });
 
-  it("renders display-name groups and preserves focus deliberately moved by a plugin", async () => {
+  it("renders plugin rows without a header and preserves focus deliberately moved by a plugin", async () => {
     const focusedByPlugin = vi.fn();
     const view: ComposerView = {
       scope: { kind: "new-thread", projectId: null },
@@ -134,14 +186,15 @@ describe("PromptBoxActionsMenu", () => {
     const draft = emptyPromptDraftState();
     const host: PluginComposerHost = {
       scope: view.scope,
-      draft,
       textEffectKey: "plus-menu-test",
       getCurrent: () => draft,
+      subscribeDraft: () => () => {},
       setDraft: vi.fn(),
       focus: vi.fn(),
     };
     const pluginItems: readonly PluginComposerPlusMenuContribution[] = [
       {
+        key: "alpha/1/tools/improve",
         pluginId: "alpha",
         customizationId: "tools",
         generation: 1,
@@ -155,6 +208,7 @@ describe("PromptBoxActionsMenu", () => {
         },
       },
       {
+        key: "zeta/1/tools/rewrite",
         pluginId: "zeta",
         customizationId: "tools",
         generation: 1,
@@ -176,6 +230,7 @@ describe("PromptBoxActionsMenu", () => {
             compactIconUrl: null,
             logoUrl: null,
             logoDarkUrl: null,
+            icons: new Map(),
           },
         ],
         [
@@ -186,6 +241,7 @@ describe("PromptBoxActionsMenu", () => {
             compactIconUrl: null,
             logoUrl: null,
             logoDarkUrl: null,
+            icons: new Map(),
           },
         ],
       ]),
@@ -215,8 +271,9 @@ describe("PromptBoxActionsMenu", () => {
       "Improve prompt",
       "Rewrite prompt",
     ]);
-    expect(screen.getByText("Alpha Assistant")).toBeTruthy();
-    expect(screen.getByText("Zeta Writer")).toBeTruthy();
+    expect(screen.queryByText("Plugin")).toBeNull();
+    expect(screen.queryByText("Alpha Assistant")).toBeNull();
+    expect(screen.queryByText("Zeta Writer")).toBeNull();
 
     fireEvent.click(screen.getByRole("menuitem", { name: "Improve prompt" }));
     await waitFor(() => {

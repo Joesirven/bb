@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useNavigate,
+  useParams,
+} from "react-router-dom";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   act,
@@ -12,35 +18,48 @@ import {
 import { createStore, Provider } from "jotai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
-import type { PluginComposerApi, PluginThreadPanelProps } from "@bb/plugin-sdk";
+import type {
+  ExperimentalComposerSelection,
+  PluginComposerApi,
+  PluginFileOpenerProps,
+  PluginNewThreadPanelProps,
+  PluginThreadPanelProps,
+} from "@get-bb/plugin-sdk";
 import { createPluginPanelFixedPanelTab } from "@/lib/fixed-panel-tabs-state";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
   type PluginNavPanelSlot,
-  type PluginRegistrationSet,
 } from "@/lib/plugin-slots";
 import {
   AUTOMATIONS_PLUGIN_ID,
   PLUGIN_PANEL_ROUTE_PATH,
   AUTOMATIONS_PLUGIN_PANEL_PATH,
 } from "@/lib/route-paths";
-import { ToolsHubExperimentProvider } from "@/components/tools/tools-experiment-context";
+import {
+  markPluginFrontendsSettled,
+  resetPluginFrontendBootStateForTest,
+} from "@/lib/plugin-frontend-boot-state";
+import { writeLastKnownPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import { PluginPanelView } from "@/views/PluginPanelView";
 import {
   PluginPanelHeaderActions,
   PluginPanelHeaderCenter,
 } from "./PluginPanelHeader";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
-import { PluginComposerActions } from "./PluginComposerActions";
+import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugin-sdk-deprecated-aliases";
+import { applyPluginCss, resetPluginCssForTest } from "@/lib/plugin-css";
+import { ComposerActionsSlot } from "./PluginComposerActions";
 import { PluginContext } from "./plugin-context";
 import {
   PluginComposerHostProvider,
   PluginComposerHostScopeProvider,
   type PluginComposerHost,
+  useComposerHostDraftNotifier,
   usePublishPluginComposerHost,
 } from "./plugin-composer-host";
 import { PluginHomepageSections } from "./PluginHomepageSections";
+import { makePluginRegistrationSet as registrationSet } from "@/test/fixtures/plugins";
 import { PluginNavSidebarItems } from "./PluginNavSidebarItems";
 import {
   getComposerInputLock,
@@ -52,36 +71,42 @@ import { getComposerTextEffects } from "@/lib/composer-text-effects";
 import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
 import {
   PluginPanelTabContent,
+  usePluginNewThreadPanelActions,
   usePluginPanelActions,
   type OpenPluginPanelArgs,
 } from "./PluginPanelActions";
+import { NewTabActions } from "@/components/secondary-panel/NewTabActions";
+import { buildFileOpenerPanelTab } from "./file-opener-tabs";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import type { PromptDraftState } from "@/lib/prompt-draft";
+import type { PromptDraftState } from "@bb/client-core";
 
 function composerTextEffectValues(storageKey: string | null) {
   return getComposerTextEffects(storageKey).map(({ effect }) => effect);
 }
 
-function registrationSet(
-  overrides: Partial<PluginRegistrationSet>,
-): PluginRegistrationSet {
-  return {
-    homepageSections: [],
-    settingsSections: [],
-    navPanels: [],
-    threadPanelActions: [],
-    composerCustomizations: [],
-    sidebarFooterActions: [],
-    fileOpeners: [],
-    messageDirectives: [],
-    ...overrides,
-  };
+function RoutedPluginPanelView() {
+  const params = useParams<{
+    pluginId: string;
+    panelPath: string;
+    "*": string;
+  }>();
+  return (
+    <PluginPanelView
+      pluginId={params.pluginId ?? ""}
+      panelPath={params.panelPath ?? ""}
+      subPath={params["*"] ?? ""}
+    />
+  );
 }
 
 afterEach(() => {
   cleanup();
   resetPluginSlotStoreForTest();
+  resetPluginFrontendBootStateForTest();
+  window.localStorage.clear();
   resetAllCrashedPluginSlotsForTest();
+  resetPluginCssForTest();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -331,7 +356,7 @@ describe("useComposer", () => {
 
   function ComposerCustomizationMount() {
     const view = useComposerView();
-    return <PluginComposerActions view={view} />;
+    return <ComposerActionsSlot view={view} />;
   }
 
   it("writes quotes into the thread draft and fires the focus bus", () => {
@@ -496,6 +521,7 @@ describe("useComposer", () => {
       });
       const draftRef = useRef(draft);
       draftRef.current = draft;
+      const subscribeDraft = useComposerHostDraftNotifier(draft);
       const host = useMemo<PluginComposerHost>(
         () => ({
           scope: {
@@ -503,13 +529,13 @@ describe("useComposer", () => {
             threadId: "thr_queue",
             queuedMessageId,
           },
-          draft,
           textEffectKey: `queued-message:thr_queue:${queuedMessageId}:1`,
           getCurrent: () => draftRef.current,
+          subscribeDraft,
           setDraft,
           focus: () => {},
         }),
-        [draft, queuedMessageId],
+        [queuedMessageId, subscribeDraft],
       );
 
       return (
@@ -600,10 +626,10 @@ describe("useComposer", () => {
                   threadId: "thr_queue",
                   queuedMessageId: "qmsg_1",
                 },
-                draft,
                 textEffectKey:
                   "queued-message:thr_queue:qmsg_1:sibling-surface",
                 getCurrent: () => draft,
+                subscribeDraft: () => () => {},
                 setDraft,
                 focus: () => {},
               }
@@ -667,6 +693,7 @@ describe("useComposer", () => {
       });
       const draftRef = useRef(draft);
       draftRef.current = draft;
+      const subscribeDraft = useComposerHostDraftNotifier(draft);
       const host = useMemo<PluginComposerHost>(
         () => ({
           scope: {
@@ -676,13 +703,13 @@ describe("useComposer", () => {
             tabId: "side-chat:one",
             childThreadId,
           },
-          draft,
           textEffectKey: `side-chat:side-chat:one:${childThreadId ?? ""}`,
           getCurrent: () => draftRef.current,
+          subscribeDraft,
           setDraft,
           focus: () => {},
         }),
-        [childThreadId, draft],
+        [childThreadId, subscribeDraft],
       );
 
       return (
@@ -799,16 +826,17 @@ describe("useComposer", () => {
       });
       const draftRef = useRef(draft);
       draftRef.current = draft;
+      const subscribeDraft = useComposerHostDraftNotifier(draft);
       const host = useMemo<PluginComposerHost>(
         () => ({
           scope: { kind: "new-thread", projectId },
-          draft,
           textEffectKey: `root:${projectId}`,
           getCurrent: () => draftRef.current,
+          subscribeDraft,
           setDraft,
           focus: () => {},
         }),
-        [draft, projectId],
+        [projectId, subscribeDraft],
       );
 
       return (
@@ -885,9 +913,9 @@ describe("useComposer", () => {
         };
         return {
           scope: { kind: "new-thread", projectId },
-          draft,
           textEffectKey: `root-state:${projectId ?? "null"}`,
           getCurrent: () => draft,
+          subscribeDraft: () => () => {},
           setDraft: () => {},
           focus: () => {},
         };
@@ -1034,11 +1062,9 @@ describe("useComposer", () => {
             threadId: "thr_scope_owner",
             queuedMessageId,
           },
-          draft,
-          // A host can retain its editable surface while its logical scope
-          // changes, as root compose does when the selected project changes.
           textEffectKey: "shared-scope-effect",
           getCurrent: () => draft,
+          subscribeDraft: () => () => {},
           setDraft: () => {},
           focus: () => {},
         }),
@@ -1211,7 +1237,6 @@ describe("useComposer", () => {
       },
     ]);
 
-    // A second mention lands after the first with a preserved gap.
     fireEvent.click(screen.getByText("n-mention"));
     expect(screen.getByTestId("draft-text").textContent).toBe(
       "ideas.md ideas.md ",
@@ -1232,6 +1257,223 @@ describe("useComposer", () => {
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining("invalid provider id"),
     );
+  });
+
+  it("routes experimental_submit to the composer that owns the submission, and refuses where none does", async () => {
+    const submit = vi.fn(async () => {});
+    let captured: PluginComposerApi | null = null;
+    registerComposerProbe("submit", (composer) => {
+      captured = composer;
+    });
+    const draft: PromptDraftState = {
+      text: "ship the notes",
+      mentions: [],
+      attachments: [],
+    };
+
+    function Harness({ withSubmit }: { withSubmit: boolean }) {
+      const host = useMemo<PluginComposerHost>(
+        () => ({
+          scope: { kind: "thread", threadId: "thr_submit" },
+          textEffectKey: "thread:thr_submit",
+          getCurrent: () => draft,
+          subscribeDraft: () => () => {},
+          setDraft: () => {},
+          focus: () => {},
+          ...(withSubmit ? { submit } : {}),
+        }),
+        [withSubmit],
+      );
+      return (
+        <PluginComposerHostProvider value={host}>
+          <ComposerCustomizationMount />
+        </PluginComposerHostProvider>
+      );
+    }
+
+    const view = render(
+      <MemoryRouter initialEntries={["/threads/thr_submit"]}>
+        <Harness withSubmit />
+      </MemoryRouter>,
+    );
+    const sendAt = Date.now() + 3_600_000;
+    await act(async () => {
+      await captured!.experimental_submit({ sendAt });
+    });
+    expect(submit).toHaveBeenCalledWith({ sendAt }, undefined);
+
+    const experimental_data = { kind: "draft" };
+    await act(async () => {
+      await captured!.experimental_submit({ experimental_data });
+    });
+    expect(submit).toHaveBeenLastCalledWith(
+      { experimental_data },
+      { pluginId: "demo", data: experimental_data },
+    );
+
+    await expect(
+      captured!.experimental_submit({ sendAt: Date.now() - 1 }),
+    ).rejects.toThrow(/future/);
+    expect(submit).toHaveBeenCalledTimes(2);
+
+    view.unmount();
+    render(
+      <MemoryRouter initialEntries={["/threads/thr_submit"]}>
+        <Harness withSubmit={false} />
+      </MemoryRouter>,
+    );
+    await expect(captured!.experimental_submit({ sendAt })).rejects.toThrow(
+      /cannot submit/,
+    );
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("useComposer().experimental_setSelection", () => {
+  function ComposerCustomizationMount() {
+    const view = useComposerView();
+    return <ComposerActionsSlot view={view} />;
+  }
+
+  function registerSelectionProbe(
+    onRender: (composer: PluginComposerApi) => void,
+  ) {
+    function SelectionProbe() {
+      onRender(useComposer());
+      return <div>selection probe</div>;
+    }
+    setPluginSlotRegistrations("demo", {
+      homepageSections: [],
+      settingsSections: [],
+      navPanels: [],
+      threadPanelActions: [],
+      sidebarFooterActions: [],
+      fileOpeners: [],
+      messageDirectives: [],
+      composerCustomizations: [
+        {
+          id: "selection",
+          actions: [{ id: "probe", component: SelectionProbe }],
+        },
+      ],
+    });
+  }
+
+  const emptyDraft: PromptDraftState = {
+    text: "",
+    mentions: [],
+    attachments: [],
+  };
+
+  function Harness({
+    host,
+  }: {
+    host: Omit<
+      PluginComposerHost,
+      "getCurrent" | "subscribeDraft" | "setDraft" | "focus"
+    >;
+  }) {
+    const value = useMemo<PluginComposerHost>(
+      () => ({
+        ...host,
+        getCurrent: () => emptyDraft,
+        subscribeDraft: () => () => {},
+        setDraft: () => {},
+        focus: () => {},
+      }),
+      [host],
+    );
+    return (
+      <PluginComposerHostProvider value={value}>
+        <ComposerCustomizationMount />
+      </PluginComposerHostProvider>
+    );
+  }
+
+  it("routes to the composer host, validates the selection, and refuses where there are no pickers", async () => {
+    const setSelection = vi.fn(
+      async (selection: ExperimentalComposerSelection) => ({
+        ...selection,
+        model: "gpt-5",
+      }),
+    );
+    let captured: PluginComposerApi | null = null;
+    registerSelectionProbe((composer) => {
+      captured = composer;
+    });
+
+    const threadView = render(
+      <MemoryRouter initialEntries={["/threads/thr_selection"]}>
+        <Harness
+          host={{
+            scope: { kind: "thread", threadId: "thr_selection" },
+            textEffectKey: "thread:thr_selection",
+            setSelection,
+          }}
+        />
+      </MemoryRouter>,
+    );
+    await expect(
+      captured!.experimental_setSelection({
+        providerId: "codex",
+        model: "gpt-5-mini",
+        reasoningLevel: "high",
+      }),
+    ).resolves.toEqual({
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+    });
+    expect(setSelection).toHaveBeenCalledWith({
+      providerId: "codex",
+      model: "gpt-5-mini",
+      reasoningLevel: "high",
+    });
+
+    await expect(
+      captured!.experimental_setSelection({
+        reasoningLevel: "extreme" as never,
+      }),
+    ).rejects.toThrow(/reasoning level/);
+    await expect(
+      captured!.experimental_setSelection({ permissionMode: "yolo" as never }),
+    ).rejects.toThrow(/permission mode/);
+    await expect(
+      captured!.experimental_setSelection({ serviceTier: "turbo" as never }),
+    ).rejects.toThrow(/service tier/);
+    await expect(
+      captured!.experimental_setSelection({
+        environment: { type: "teleport" } as never,
+      }),
+    ).rejects.toThrow(/environment/);
+    expect(setSelection).toHaveBeenCalledTimes(1);
+    threadView.unmount();
+
+    for (const scope of [
+      {
+        kind: "queued-message" as const,
+        threadId: "thr_selection",
+        queuedMessageId: "qmsg_1",
+      },
+      {
+        kind: "side-chat" as const,
+        projectId: "proj_1",
+        parentThreadId: "thr_selection",
+        tabId: "side-chat:one",
+        childThreadId: null,
+      },
+    ]) {
+      const view = render(
+        <MemoryRouter initialEntries={["/threads/thr_selection"]}>
+          <Harness host={{ scope, textEffectKey: `${scope.kind}:probe` }} />
+        </MemoryRouter>,
+      );
+      await expect(
+        captured!.experimental_setSelection({ model: "gpt-5" }),
+      ).rejects.toThrow(/no pickers/);
+      view.unmount();
+    }
+    expect(setSelection).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1257,22 +1499,17 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
     );
   }
 
-  it.each([true, false])(
-    "keeps the Automations row in the nav list when Extensions is enabled=%s",
-    (enabled) => {
-      registerAutomationsPanel();
+  it("keeps the Automations row in the nav list", () => {
+    registerAutomationsPanel();
 
-      render(
-        <ToolsHubExperimentProvider enabled={enabled}>
-          <MemoryRouter>
-            <PluginNavSidebarItems />
-          </MemoryRouter>
-        </ToolsHubExperimentProvider>,
-      );
+    render(
+      <MemoryRouter>
+        <PluginNavSidebarItems />
+      </MemoryRouter>,
+    );
 
-      expect(screen.getByRole("button", { name: "Automations" })).toBeDefined();
-    },
-  );
+    expect(screen.getByRole("button", { name: "Automations" })).toBeDefined();
+  });
 
   it("renders a sidebar entry that routes to the plugin panel", () => {
     setPluginSlotRegistrations(
@@ -1294,12 +1531,74 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
         <PluginNavSidebarItems />
         <Routes>
           <Route path="/" element={<div>home</div>} />
-          <Route path={PLUGIN_PANEL_ROUTE_PATH} element={<PluginPanelView />} />
+          <Route
+            path={PLUGIN_PANEL_ROUTE_PATH}
+            element={<RoutedPluginPanelView />}
+          />
         </Routes>
       </MemoryRouter>,
     );
     fireEvent.click(screen.getByText("Demo board"));
     expect(screen.getByText("board panel body")).toBeDefined();
+  });
+
+  it("releases the plugin stylesheet when navigation unmounts the panel route", async () => {
+    vi.useFakeTimers();
+    setPluginSlotRegistrations(
+      "demo",
+      registrationSet({
+        navPanels: [
+          {
+            id: "board",
+            title: "Demo board",
+            icon: "columns",
+            path: "board",
+            component: Board,
+          },
+        ],
+      }),
+    );
+    applyPluginCss("demo", "/demo.css?h=route");
+    function LeavePanel() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate("/")}>
+          Leave panel
+        </button>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={["/plugins/demo/board"]}>
+        <Routes>
+          <Route
+            path={PLUGIN_PANEL_ROUTE_PATH}
+            element={
+              <>
+                <LeavePanel />
+                <RoutedPluginPanelView />
+              </>
+            }
+          />
+          <Route path="/" element={<div>home</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(
+      document.head.querySelector('link[data-bb-plugin-css="demo"]'),
+    ).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Leave panel" }));
+    await act(async () => {});
+    expect(screen.getByText("home")).toBeDefined();
+    expect(
+      document.head.querySelector('link[data-bb-plugin-css="demo"]'),
+    ).not.toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(
+      document.head.querySelector('link[data-bb-plugin-css="demo"]'),
+    ).toBeNull();
   });
 
   it("shows a plugin panel's position when it is open in a split", () => {
@@ -1395,14 +1694,82 @@ describe("PluginNavSidebarItems + PluginPanelView", () => {
     ).toBe("page");
   });
 
-  it("shows a placeholder for an unknown plugin panel route", () => {
+  it("draws a remembered plugin row before boot and keeps the same node when the plugin registers", () => {
+    resetPluginFrontendBootStateForTest();
+    writeLastKnownPluginNavPanelChrome([
+      {
+        pluginId: "demo",
+        id: "board",
+        path: "board",
+        title: "Demo board",
+        icon: "columns",
+      },
+    ]);
+    render(
+      <MemoryRouter>
+        <PluginNavSidebarItems />
+      </MemoryRouter>,
+    );
+    const rememberedRow = screen.getByRole("button", { name: "Demo board" });
+
+    act(() => {
+      setPluginSlotRegistrations(
+        "demo",
+        registrationSet({
+          navPanels: [
+            {
+              id: "board",
+              title: "Demo board",
+              icon: "columns",
+              path: "board",
+              component: Board,
+            },
+          ],
+        }),
+      );
+      markPluginFrontendsSettled();
+    });
+    expect(screen.getByRole("button", { name: "Demo board" })).toBe(
+      rememberedRow,
+    );
+  });
+
+  it("drops a remembered plugin row that never registers once frontends have settled", () => {
+    resetPluginFrontendBootStateForTest();
+    writeLastKnownPluginNavPanelChrome([
+      {
+        pluginId: "ghost",
+        id: "board",
+        path: "board",
+        title: "Ghost board",
+        icon: "columns",
+      },
+    ]);
+    render(
+      <MemoryRouter>
+        <PluginNavSidebarItems />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("button", { name: "Ghost board" })).toBeDefined();
+    act(() => markPluginFrontendsSettled());
+    expect(screen.queryByRole("button", { name: "Ghost board" })).toBeNull();
+  });
+
+  it("stays quiet for an unknown panel until plugin frontends have booted", () => {
+    resetPluginFrontendBootStateForTest();
     render(
       <MemoryRouter initialEntries={["/plugins/ghost/board"]}>
         <Routes>
-          <Route path={PLUGIN_PANEL_ROUTE_PATH} element={<PluginPanelView />} />
+          <Route
+            path={PLUGIN_PANEL_ROUTE_PATH}
+            element={<RoutedPluginPanelView />}
+          />
         </Routes>
       </MemoryRouter>,
     );
+    expect(screen.queryByText(/This plugin panel is not available/)).toBeNull();
+
+    act(() => markPluginFrontendsSettled());
     expect(
       screen.getByText(/This plugin panel is not available/),
     ).toBeDefined();
@@ -1433,7 +1800,10 @@ describe("plugin panel shared title bar and full-bleed body", () => {
     return render(
       <MemoryRouter initialEntries={[route]}>
         <Routes>
-          <Route path={PLUGIN_PANEL_ROUTE_PATH} element={<PluginPanelView />} />
+          <Route
+            path={PLUGIN_PANEL_ROUTE_PATH}
+            element={<RoutedPluginPanelView />}
+          />
         </Routes>
       </MemoryRouter>,
     );
@@ -1448,23 +1818,24 @@ describe("plugin panel shared title bar and full-bleed body", () => {
     const panel = panelSlot({ headerContent: ExplodingAccessory });
     render(
       <>
-        <PluginPanelHeaderCenter panel={panel} />
+        <PluginPanelHeaderCenter chrome={panel} />
         <PluginPanelHeaderActions panel={panel} subPath="" />
       </>,
     );
-    // The header center survives; the accessory is hidden, not chip-ified.
     expect(screen.getByText("Demo board")).toBeDefined();
     expect(screen.queryByText(/plugin demo crashed/)).toBeNull();
   });
 
-  it("always renders the shared title and headerContent", () => {
+  it("gives headerContent independent CSS ownership without a mounted panel body", async () => {
+    vi.useFakeTimers();
     function Accessory() {
       return <button type="button">Toggle sidebar</button>;
     }
     const panel = panelSlot({ headerContent: Accessory });
-    render(
+    applyPluginCss("demo", "/demo.css?h=header");
+    const view = render(
       <>
-        <PluginPanelHeaderCenter panel={panel} />
+        <PluginPanelHeaderCenter chrome={panel} />
         <PluginPanelHeaderActions panel={panel} subPath="notes/today.md" />
       </>,
     );
@@ -1472,18 +1843,35 @@ describe("plugin panel shared title bar and full-bleed body", () => {
     expect(
       screen.getByRole("button", { name: "Toggle sidebar" }),
     ).toBeDefined();
+    expect(
+      document.head.querySelector('link[data-bb-plugin-css="demo"]'),
+    ).not.toBeNull();
+    expect(screen.queryByTestId("plugin-panel-body")).toBeNull();
+
+    view.unmount();
+    await act(async () => {});
+    expect(
+      document.head.querySelector('link[data-bb-plugin-css="demo"]'),
+    ).not.toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(
+      document.head.querySelector('link[data-bb-plugin-css="demo"]'),
+    ).toBeNull();
   });
 
-  it("gives the component a zero-padding full-bleed body", () => {
-    setPluginSlotRegistrations(
-      "demo",
-      registrationSet({ navPanels: [panelSlot({})] }),
+  it("keys the right-panel toggle target to its owning pane", () => {
+    const panel = panelSlot({});
+    render(
+      <PluginPanelHeaderActions panel={panel} paneId="pane-docs" subPath="" />,
     );
-    renderPanelBody();
-    const body = screen.getByTestId("plugin-panel-body");
-    expect(body.className).toContain("-m-4");
-    expect(body.className).toContain("md:-m-5");
-    expect(body.className).not.toMatch(/(?:^|\s)p[trblxy]?-/u);
+
+    expect(
+      document
+        .querySelector("[data-plugin-right-panel-toggle-portal]")
+        ?.getAttribute("data-plugin-right-panel-toggle-portal"),
+    ).toBe("plugin-panel:demo:board:pane-docs");
   });
 
   it("still contains a crashing panel inside the error boundary", () => {
@@ -1508,6 +1896,17 @@ describe("plugin thread panel actions", () => {
     return (
       <div>
         panel body for {threadId} / {JSON.stringify(params)}
+      </div>
+    );
+  }
+
+  function NewThreadPanelProbe({
+    projectId,
+    params,
+  }: PluginNewThreadPanelProps) {
+    return (
+      <div>
+        new thread panel for {String(projectId)} / {JSON.stringify(params)}
       </div>
     );
   }
@@ -1563,7 +1962,12 @@ describe("plugin thread panel actions", () => {
               setTab(createPluginPanelFixedPanelTab(args))
             }
           />
-          {tab ? <PluginPanelTabContent tab={tab} threadId="thr_9" /> : null}
+          {tab ? (
+            <PluginPanelTabContent
+              tab={tab}
+              context={{ kind: "thread", threadId: "thr_9" }}
+            />
+          ) : null}
         </>
       );
     }
@@ -1578,8 +1982,9 @@ describe("plugin thread panel actions", () => {
     ).toBeDefined();
   });
 
-  it("contains a throwing run and rejects non-JSON params without opening", () => {
+  it("contains a throwing run and declines non-JSON params without opening", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const declines: boolean[] = [];
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
     setPluginSlotRegistrations(
@@ -1598,14 +2003,19 @@ describe("plugin thread panel actions", () => {
             id: "cyclic",
             title: "Cyclic",
             component: PanelProbe,
-            run: ({ openPanel }) => openPanel({ params: cyclic as never }),
+            run: ({ openPanel }) => {
+              declines.push(openPanel({ params: cyclic as never }));
+            },
           },
           {
             id: "coerced",
             title: "Coerced",
             component: PanelProbe,
-            run: ({ openPanel }) =>
-              openPanel({ params: new Date("2026-01-01") as never }),
+            run: ({ openPanel }) => {
+              declines.push(
+                openPanel({ params: new Date("2026-01-01") as never }),
+              );
+            },
           },
         ],
       }),
@@ -1616,7 +2026,63 @@ describe("plugin thread panel actions", () => {
     fireEvent.click(screen.getByText("Cyclic"));
     fireEvent.click(screen.getByText("Coerced"));
     expect(openPluginPanel).not.toHaveBeenCalled();
+    expect(declines).toEqual([false, false]);
     expect(warn).toHaveBeenCalledTimes(3);
+  });
+
+  it("reports an accepted open as true from both panel action kinds", () => {
+    const accepted: boolean[] = [];
+    setPluginSlotRegistrations(
+      "demo",
+      registrationSet({
+        threadPanelActions: [
+          {
+            id: "issue",
+            title: "Thread action",
+            component: PanelProbe,
+            run: ({ openPanel }) => {
+              accepted.push(openPanel({ params: { source: "thread" } }));
+            },
+          },
+        ],
+        newThreadPanelActions: [
+          {
+            id: "setup",
+            title: "Root action",
+            component: NewThreadPanelProbe,
+            run: ({ openPanel }) => {
+              accepted.push(openPanel({ params: { source: "root" } }));
+            },
+          },
+        ],
+      }),
+    );
+
+    function BothActionsHarness() {
+      const threadEntries = usePluginPanelActions({
+        openPluginPanel: () => undefined,
+        threadId: "thr_9",
+      });
+      const rootEntries = usePluginNewThreadPanelActions({
+        openPluginPanel: () => undefined,
+        projectId: "proj_1",
+      });
+      return (
+        <div>
+          {[...threadEntries, ...rootEntries].map((entry) => (
+            <button key={entry.id} type="button" onClick={entry.onSelect}>
+              {entry.title}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    render(<BothActionsHarness />);
+    fireEvent.click(screen.getByText("Thread action"));
+    fireEvent.click(screen.getByText("Root action"));
+
+    expect(accepted).toEqual([true, true]);
   });
 
   it("offers no actions outside a thread context", () => {
@@ -1632,6 +2098,69 @@ describe("plugin thread panel actions", () => {
     expect(screen.queryByText("Issue")).toBeNull();
   });
 
+  it("offers only opted-in New thread actions on the root panel", () => {
+    setPluginSlotRegistrations(
+      "demo",
+      registrationSet({
+        threadPanelActions: [
+          { id: "issue", title: "Thread issue", component: PanelProbe },
+        ],
+        newThreadPanelActions: [
+          {
+            id: "setup",
+            title: "Set up thread",
+            icon: "Wand",
+            component: NewThreadPanelProbe,
+            run: ({ projectId, openPanel }) => {
+              openPanel({
+                title: `Setup for ${String(projectId)}`,
+                params: { source: "root" },
+              });
+            },
+          },
+        ],
+      }),
+    );
+
+    function RootActionHarness() {
+      const [tab, setTab] = useState<ReturnType<
+        typeof createPluginPanelFixedPanelTab
+      > | null>(null);
+      const entries = usePluginNewThreadPanelActions({
+        openPluginPanel: (args) => setTab(createPluginPanelFixedPanelTab(args)),
+        projectId: "proj_1",
+      });
+      return (
+        <>
+          <NewTabActions
+            onStartTerminal={() => undefined}
+            pluginActions={entries}
+          />
+          {tab ? (
+            <PluginPanelTabContent
+              tab={tab}
+              context={{ kind: "new-thread", projectId: "proj_1" }}
+            />
+          ) : null}
+        </>
+      );
+    }
+
+    const root = render(<RootActionHarness />);
+    expect(screen.getByText("Start terminal")).toBeDefined();
+    expect(screen.getByText("Set up thread")).toBeDefined();
+    expect(screen.queryByText("Thread issue")).toBeNull();
+    fireEvent.click(screen.getByText("Set up thread"));
+    expect(
+      screen.getByText('new thread panel for proj_1 / {"source":"root"}'),
+    ).toBeDefined();
+    root.unmount();
+
+    render(<ActionsProbe threadId="thr_9" openPluginPanel={vi.fn()} />);
+    expect(screen.getByText("Thread issue")).toBeDefined();
+    expect(screen.queryByText("Set up thread")).toBeNull();
+  });
+
   it("degrades to a placeholder when the tab's action is gone", () => {
     const tab = createPluginPanelFixedPanelTab({
       actionId: "issue",
@@ -1639,7 +2168,12 @@ describe("plugin thread panel actions", () => {
       pluginId: "ghost",
       title: "Issue",
     });
-    render(<PluginPanelTabContent tab={tab} threadId="thr_9" />);
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_9" }}
+      />,
+    );
     expect(screen.getByText(/This plugin tab is not available/)).toBeDefined();
   });
 
@@ -1659,7 +2193,12 @@ describe("plugin thread panel actions", () => {
       title: "Issue",
     });
 
-    render(<PluginPanelTabContent tab={tab} threadId="thr_9" />);
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_9" }}
+      />,
+    );
     expect(screen.getByText("panel body for thr_9 / null")).toBeDefined();
   });
 });
@@ -1688,47 +2227,259 @@ describe("plugin file opener tabs", () => {
             id: "editor",
             title: "Notes editor",
             extensions: ["md"],
-            component: MarkdownEditorProbe,
+            component: (props) => (
+              <>
+                <MarkdownEditorProbe {...props} />
+                <output data-testid="opener-target">
+                  {JSON.stringify(props.experimental_lineRange)}
+                </output>
+              </>
+            ),
           },
         ],
       }),
     );
-    const tab = createPluginPanelFixedPanelTab({
-      actionId: "file-opener:editor",
-      paramsJson: JSON.stringify({
-        path: "notes/todo.md",
-        source: {
-          kind: "workspace",
-          threadId: null,
-          environmentId: "env_1",
-          projectId: null,
-        },
+    const tab = {
+      ...createPluginPanelFixedPanelTab({
+        actionId: "file-opener:editor",
+        paramsJson: JSON.stringify({
+          path: "notes/todo.md",
+          source: {
+            kind: "workspace",
+            threadId: null,
+            environmentId: "env_1",
+            projectId: null,
+          },
+        }),
+        pluginId: "notes",
+        title: "todo.md",
       }),
-      pluginId: "notes",
-      title: "todo.md",
-    });
+      fileOpenerOwner: {
+        kind: "workspace-file-preview" as const,
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 7, endLineNumber: 9 },
+          path: "notes/todo.md",
+          source: { kind: "working-tree" as const },
+          statusLabel: null,
+        },
+        threadId: null,
+      },
+    };
 
-    render(<PluginPanelTabContent tab={tab} threadId={null} />);
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "new-thread", projectId: null }}
+        fileOpenerOriginal={<div>native preview</div>}
+      />,
+    );
 
     expect(
       screen.getByText("editor notes/todo.md @ workspace:env_1"),
     ).toBeDefined();
+    expect(screen.getByTestId("opener-target").textContent).toBe(
+      '{"startLineNumber":7,"endLineNumber":9}',
+    );
   });
 
-  it("degrades to a placeholder when the opener is gone or params are junk", () => {
-    const orphanTab = createPluginPanelFixedPanelTab({
-      actionId: "file-opener:gone",
-      paramsJson: JSON.stringify({
-        path: "a.md",
-        source: { kind: "workspace" },
+  it.each(["workspace", "host", "thread-storage"] as const)(
+    "forwards %s targets and refreshes only when the owner changes",
+    (kind) => {
+      const seen = vi.fn<(props: PluginFileOpenerProps) => void>();
+      setPluginSlotRegistrations(
+        "notes",
+        registrationSet({
+          fileOpeners: [
+            {
+              id: "editor",
+              title: "Notes editor",
+              extensions: ["md"],
+              component: (props) => {
+                seen(props);
+                return <div>editor</div>;
+              },
+            },
+          ],
+        }),
+      );
+      const makeTab = (
+        lineRange: { startLineNumber: number; endLineNumber: number } | null,
+      ) =>
+        buildFileOpenerPanelTab(
+          { id: "editor", pluginId: "notes" },
+          {
+            path: "notes/todo.md",
+            source: {
+              kind,
+              environmentId: "env_1",
+              projectId: null,
+              threadId: "thr_1",
+            },
+          },
+          kind === "workspace"
+            ? {
+                kind: "workspace-file-preview",
+                environmentId: "env_1",
+                projectId: null,
+                threadId: "thr_1",
+                tab: {
+                  path: "notes/todo.md",
+                  lineRange,
+                  source: { kind: "working-tree" },
+                  statusLabel: null,
+                },
+              }
+            : kind === "host"
+              ? {
+                  kind: "host-file-preview",
+                  environmentId: "env_1",
+                  hostId: null,
+                  threadId: "thr_1",
+                  tab: { path: "notes/todo.md", lineRange },
+                }
+              : {
+                  kind: "thread-storage-file-preview",
+                  environmentId: "env_1",
+                  threadId: "thr_1",
+                  tab: { path: "notes/todo.md", lineRange },
+                },
+        );
+      let tab = makeTab({ startLineNumber: 12, endLineNumber: 12 });
+      const content = () => (
+        <PluginPanelTabContent
+          tab={tab}
+          context={{ kind: "thread", threadId: "thr_1" }}
+          fileOpenerOriginal={<div>native</div>}
+        />
+      );
+      const mounted = render(content());
+      const first = seen.mock.lastCall?.[0];
+      expect(first?.experimental_lineRange).toEqual({
+        startLineNumber: 12,
+        endLineNumber: 12,
+      });
+      mounted.rerender(content());
+      expect(seen.mock.lastCall?.[0].experimental_lineRange).toBe(
+        first?.experimental_lineRange,
+      );
+      tab = makeTab({ startLineNumber: 12, endLineNumber: 12 });
+      mounted.rerender(content());
+      expect(seen.mock.lastCall?.[0].experimental_lineRange).not.toBe(
+        first?.experimental_lineRange,
+      );
+      expect(seen.mock.lastCall?.[0].source).toBe(first?.source);
+      tab = makeTab({ startLineNumber: 20, endLineNumber: 24 });
+      mounted.rerender(content());
+      expect(seen.mock.lastCall?.[0].experimental_lineRange).toEqual({
+        startLineNumber: 20,
+        endLineNumber: 24,
+      });
+      tab = makeTab(null);
+      mounted.rerender(content());
+      expect(seen.mock.lastCall?.[0].experimental_lineRange).toBeNull();
+    },
+  );
+
+  it("lets an opener delegate to the exact native preview node", () => {
+    function DelegatingEditor({ Original }: PluginFileOpenerProps) {
+      return <Original />;
+    }
+    setPluginSlotRegistrations(
+      "notes",
+      registrationSet({
+        fileOpeners: [
+          {
+            id: "editor",
+            title: "Notes editor",
+            extensions: ["md"],
+            component: DelegatingEditor,
+          },
+        ],
       }),
-      pluginId: "ghost",
-      title: "a.md",
-    });
-    const { unmount } = render(
-      <PluginPanelTabContent tab={orphanTab} threadId={null} />,
     );
-    expect(screen.getByText(/file opener is not available/)).toBeDefined();
+    const tab = buildFileOpenerPanelTab(
+      { id: "editor", pluginId: "notes" },
+      {
+        path: "notes/todo.md",
+        source: {
+          kind: "workspace",
+          environmentId: "env_1",
+          projectId: null,
+          threadId: "thr_1",
+        },
+      },
+      {
+        kind: "workspace-file-preview",
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 7, endLineNumber: 9 },
+          path: "notes/todo.md",
+          source: { kind: "working-tree" },
+          statusLabel: null,
+        },
+        threadId: "thr_1",
+      },
+    );
+
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_1" }}
+        fileOpenerOriginal={
+          <button type="button">Native line 7 and editor actions</button>
+        }
+      />,
+    );
+
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native line 7 and editor actions",
+    );
+  });
+
+  it("uses the owner when the opener is gone and a placeholder for junk params", () => {
+    const orphanTab = {
+      ...createPluginPanelFixedPanelTab({
+        actionId: "file-opener:gone",
+        paramsJson: JSON.stringify({
+          path: "a.md",
+          source: {
+            kind: "workspace",
+            threadId: null,
+            environmentId: "env_1",
+            projectId: null,
+          },
+        }),
+        pluginId: "ghost",
+        title: "a.md",
+      }),
+      fileOpenerOwner: {
+        kind: "workspace-file-preview" as const,
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 3, endLineNumber: 4 },
+          path: "a.md",
+          source: { kind: "working-tree" as const },
+          statusLabel: null,
+        },
+        threadId: null,
+      },
+    };
+    const { unmount } = render(
+      <PluginPanelTabContent
+        tab={orphanTab}
+        context={{ kind: "new-thread", projectId: null }}
+        fileOpenerOriginal={
+          <button type="button">Native preview actions for a.md</button>
+        }
+      />,
+    );
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native preview actions for a.md",
+    );
     unmount();
 
     setPluginSlotRegistrations(
@@ -1750,7 +2501,175 @@ describe("plugin file opener tabs", () => {
       pluginId: "notes",
       title: "junk",
     });
-    render(<PluginPanelTabContent tab={junkParamsTab} threadId={null} />);
+    render(
+      <PluginPanelTabContent
+        tab={junkParamsTab}
+        context={{ kind: "new-thread", projectId: null }}
+        fileOpenerOriginal={<div>must not render</div>}
+      />,
+    );
     expect(screen.getByText(/file opener is not available/)).toBeDefined();
+  });
+
+  it("restores the exact native preview node when the opener crashes", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    function CrashingEditor(): never {
+      throw new Error("editor crashed");
+    }
+    setPluginSlotRegistrations(
+      "notes",
+      registrationSet({
+        fileOpeners: [
+          {
+            id: "editor",
+            title: "Notes editor",
+            extensions: ["md"],
+            component: CrashingEditor,
+          },
+        ],
+      }),
+    );
+    const tab = {
+      ...createPluginPanelFixedPanelTab({
+        actionId: "file-opener:editor",
+        paramsJson: JSON.stringify({
+          path: "notes/todo.md",
+          source: {
+            kind: "workspace",
+            threadId: "thr_1",
+            environmentId: "env_1",
+            projectId: null,
+          },
+        }),
+        pluginId: "notes",
+        title: "todo.md",
+      }),
+      fileOpenerOwner: {
+        kind: "workspace-file-preview" as const,
+        environmentId: "env_1",
+        projectId: null,
+        tab: {
+          lineRange: { startLineNumber: 7, endLineNumber: 9 },
+          path: "notes/todo.md",
+          source: { kind: "working-tree" as const },
+          statusLabel: null,
+        },
+        threadId: "thr_1",
+      },
+    };
+
+    render(
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_1" }}
+        fileOpenerOriginal={
+          <button type="button">Native selection and editor actions</button>
+        }
+      />,
+    );
+
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native selection and editor actions",
+    );
+  });
+});
+
+describe("file opener experimental_Original alias", () => {
+  beforeEach(() => {
+    resetDeprecatedAliasWarningsForTests();
+  });
+
+  function registerOpener(
+    component: (props: PluginFileOpenerProps) => React.ReactNode,
+  ) {
+    setPluginSlotRegistrations(
+      "notes",
+      registrationSet({
+        fileOpeners: [
+          {
+            id: "editor",
+            title: "Notes editor",
+            extensions: ["md"],
+            component,
+          },
+        ],
+      }),
+    );
+  }
+
+  const tab = buildFileOpenerPanelTab(
+    { id: "editor", pluginId: "notes" },
+    {
+      path: "notes/todo.md",
+      source: {
+        kind: "workspace",
+        environmentId: "env_1",
+        projectId: null,
+        threadId: "thr_1",
+      },
+    },
+    {
+      kind: "workspace-file-preview",
+      environmentId: "env_1",
+      projectId: null,
+      tab: {
+        lineRange: { startLineNumber: 7, endLineNumber: 9 },
+        path: "notes/todo.md",
+        source: { kind: "working-tree" },
+        statusLabel: null,
+      },
+      threadId: "thr_1",
+    },
+  );
+
+  function renderOpener(nativePreview: string) {
+    return (
+      <PluginPanelTabContent
+        tab={tab}
+        context={{ kind: "thread", threadId: "thr_1" }}
+        fileOpenerOriginal={<button type="button">{nativePreview}</button>}
+      />
+    );
+  }
+
+  it("delegates to the native preview through the alias and warns once across renders", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let renders = 0;
+    registerOpener(({ experimental_Original: LegacyOriginal }) => {
+      renders += 1;
+      return LegacyOriginal === undefined ? (
+        <div>alias missing</div>
+      ) : (
+        <LegacyOriginal />
+      );
+    });
+
+    const { rerender } = render(renderOpener("Native preview and actions"));
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native preview and actions",
+    );
+
+    rerender(renderOpener("Native preview for line 7"));
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native preview for line 7",
+    );
+    expect(renders).toBe(2);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      "experimental_Original is deprecated; use Original. Removed in bb 0.42",
+    );
+  });
+
+  it("never warns for an opener that reads Original", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    registerOpener(({ Original }) => <Original />);
+
+    render(renderOpener("Native preview and actions"));
+
+    expect(screen.getByRole("button").textContent).toBe(
+      "Native preview and actions",
+    );
+    expect(warn).not.toHaveBeenCalled();
   });
 });

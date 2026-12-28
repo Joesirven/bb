@@ -13,6 +13,7 @@ import {
   schema,
   server,
   session,
+  sha256Hex,
   user,
 } from "@bb/connect-db";
 
@@ -20,6 +21,7 @@ import {
   createDesktopSessionCookie,
   listAccountServers,
   resolveAccountUserId,
+  revokeServerCredential,
   verifyDesktopSessionCookie,
   verifyServerCredential,
 } from "./servers.js";
@@ -28,9 +30,9 @@ import {
   assignMachineLabelForCredential,
   sanitizeMachineLabelBase,
 } from "./machine-label.js";
+import { SECURE_SESSION_COOKIE } from "./cloud-dev.js";
 import { verifyMachineCredential } from "./session.js";
 
-// Real in-memory SQLite (never mock the DB). Same harness as session.test.ts.
 const MIGRATIONS_DIR = fileURLToPath(
   new URL("../../../packages/connect-db/migrations", import.meta.url),
 );
@@ -54,16 +56,6 @@ afterEach(() => {
 });
 
 const now = new Date("2026-07-01T12:00:00.000Z");
-
-async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(value),
-  );
-  return [...new Uint8Array(digest)]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
 
 function seedUser(id: string): void {
   db.insert(user)
@@ -220,6 +212,49 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
     expect(await verifyServerCredential("wrong", db)).toBeNull();
   });
 
+  it("revokes only the row authenticated by the presenting server", async () => {
+    seedUser("acct-a");
+    const plaintext = "bbcred_revoke_this_server";
+    seedServer({
+      id: "s1",
+      userId: "acct-a",
+      name: "default",
+      subdomain: "sawyer",
+      credentialHash: await sha256Hex(plaintext),
+    });
+    seedServer({
+      id: "s2",
+      userId: "acct-a",
+      name: "desktop",
+      subdomain: "sawyer-desktop",
+      credentialHash: await sha256Hex("bbcred_keep_this_server"),
+    });
+
+    expect(await verifyServerCredential(plaintext, db)).toBe("acct-a");
+    await expect(revokeServerCredential(plaintext, db)).resolves.toEqual({
+      subdomain: "sawyer",
+    });
+
+    const rows = await db
+      .select({
+        id: server.id,
+        credentialHash: server.credentialHash,
+        revokedAt: server.revokedAt,
+      })
+      .from(server)
+      .all();
+    expect(rows.find((row) => row.id === "s1")).toMatchObject({
+      credentialHash: null,
+      revokedAt: expect.any(Date),
+    });
+    expect(rows.find((row) => row.id === "s2")).toMatchObject({
+      credentialHash: await sha256Hex("bbcred_keep_this_server"),
+      revokedAt: null,
+    });
+    await expect(verifyServerCredential(plaintext, db)).resolves.toBeNull();
+    await expect(revokeServerCredential(plaintext, db)).resolves.toBeNull();
+  });
+
   it("authenticates a machine credential and isolates cross-account rows", async () => {
     seedUser("acct-a");
     seedUser("acct-b");
@@ -254,7 +289,12 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
     const req = new Request("https://sawyer.getbb.app/api/connect/servers", {
       headers: { "x-bb-connect-machine": machinePlain },
     });
-    const userId = await resolveAccountUserId(req, "secret", db);
+    const userId = await resolveAccountUserId(
+      req,
+      "secret",
+      db,
+      SECURE_SESSION_COOKIE,
+    );
     expect(userId).toBe("acct-a");
     const listed = await listAccountServers(db, userId!, now.getTime());
     expect(listed.map((s) => s.handle)).toEqual(["sawyer"]);
@@ -262,13 +302,13 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
 
   it("returns null (unauthorized) when no credential or session is presented", async () => {
     const req = new Request("https://sawyer.getbb.app/api/connect/servers");
-    expect(await resolveAccountUserId(req, "secret", db)).toBeNull();
+    expect(
+      await resolveAccountUserId(req, "secret", db, SECURE_SESSION_COOKIE),
+    ).toBeNull();
   });
 
   it("accepts a valid owner session cookie", async () => {
     seedUser("acct-a");
-    // verifySessionCookie checks HMAC(token, secret) then session row by token.
-    // Use a real HMAC so the signature path succeeds.
     const token = "sess_token_abc";
     const secret = "test-better-auth-secret";
     const key = await crypto.subtle.importKey(
@@ -290,7 +330,6 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
       .values({
         id: "sess1",
         token,
-        // Must be relative to wall clock: verifySessionCookie uses Date.now().
         expiresAt: new Date(Date.now() + 60_000),
         userId: "acct-a",
         createdAt: now,
@@ -303,7 +342,24 @@ describe("verifyServerCredential / resolveAccountUserId", () => {
         cookie: `__Secure-better-auth.session_token=${cookieValue}`,
       },
     });
-    expect(await resolveAccountUserId(req, secret, db)).toBe("acct-a");
+    expect(
+      await resolveAccountUserId(req, secret, db, SECURE_SESSION_COOKIE),
+    ).toBe("acct-a");
+
+    const localRequest = new Request(
+      "http://sawyer.bb.localhost:8787/api/connect/servers",
+      {
+        headers: { cookie: `better-auth.session_token=${cookieValue}` },
+      },
+    );
+    expect(
+      await resolveAccountUserId(
+        localRequest,
+        secret,
+        db,
+        "better-auth.session_token",
+      ),
+    ).toBe("acct-a");
   });
 });
 
@@ -492,10 +548,7 @@ describe("machine label assignment", () => {
     );
 
     await attaching;
-    // The machine update has not begun, so neither source nor claim exists.
     expect(db.select().from(labelClaim).all()).toEqual([]);
-    // Simulate an old web worker: it inserts only the server source row. The
-    // migration trigger claims the label in that same statement.
     seedServer({
       id: "old-writer-server",
       userId: "acct-b",

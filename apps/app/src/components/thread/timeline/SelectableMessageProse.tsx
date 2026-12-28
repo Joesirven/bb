@@ -20,27 +20,17 @@ export interface MessageProseSelection {
   sourceSeqEnd?: number;
 }
 
-export interface SelectableMessageProseProps {
+interface SelectableMessageProseProps {
   children: ReactNode;
   className?: string;
-  /**
-   * Reports the current in-bounds selection (or `null` when the selection is
-   * empty/collapsed/outside this node). Optional so the timeline can mount
-   * this wrapper before the controller that consumes selections is wired in.
-   */
   onSelect?: (selection: MessageProseSelection | null) => void;
 }
 
 export const MULTI_CLICK_SELECTION_REPORT_DELAY_MS = 180;
 const SELECTION_DRAG_DIRECTION_THRESHOLD_PX = 4;
+const CLIPBOARD_REPLACED_CONTENT_SELECTOR =
+  "audio, canvas, embed, iframe, img, object, video";
 
-/**
- * Pure predicate: does `selection` fall entirely within `node`?
- *
- * Extracted so it is unit-testable without a DOM/selection harness. `node`
- * and the selection nodes only need a `contains(other)` method, so this also
- * accepts lightweight fakes in tests.
- */
 export function isSelectionWithinNode(
   node: Pick<Node, "contains"> | null,
   selection: {
@@ -63,7 +53,7 @@ export function isSelectionWithinNode(
   );
 }
 
-function firstClientRect(range: Range): DOMRect | null {
+export function firstClientRect(range: Range): DOMRect | null {
   const rects = range.getClientRects();
   for (let index = 0; index < rects.length; index += 1) {
     const rect = rects.item(index);
@@ -99,8 +89,6 @@ function isSelectionBoundarySpillWithinNode(
     return false;
   }
 
-  // Triple-clicking a final paragraph can place the focus/common nodes just
-  // outside this wrapper while selecting only this node's text plus newlines.
   return normalizeSelectionText(node.textContent ?? "").includes(
     normalizedSelectionText,
   );
@@ -133,9 +121,7 @@ export function anchorPointFromMouseEvent(
   return { x: event.clientX, y: event.clientY };
 }
 
-export function usesLiveSelectionRange(
-  pointerType: string | undefined,
-): boolean {
+function usesLiveSelectionRange(pointerType: string | undefined): boolean {
   return (
     pointerType !== undefined && pointerType !== "" && pointerType !== "mouse"
   );
@@ -147,9 +133,6 @@ export function selectionAnchorFromPointerRelease(
     pointerType?: string;
   },
 ): SelectionAnchor | null {
-  // Touch and pen selection handles can keep moving after the initial pointer
-  // release. Anchor those selections from the live Range rect instead of a
-  // release coordinate that becomes stale as the user adjusts the handles.
   if (usesLiveSelectionRange(releaseEvent.pointerType)) {
     return null;
   }
@@ -166,14 +149,6 @@ export function selectionAnchorFromPointerRelease(
         ? "bottom"
         : "top",
   };
-}
-
-function isEventTargetWithinNode(
-  event: Event,
-  node: HTMLElement | null,
-): boolean {
-  if (node === null || !(event.target instanceof Node)) return false;
-  return node.contains(event.target);
 }
 
 function readSelectionWithinNode(
@@ -207,11 +182,347 @@ function readSelectionWithinNode(
   return null;
 }
 
-/**
- * Wraps agent prose and reports text selections whose endpoints both fall
- * inside the wrapped node. Selections that escape the node (or are collapsed)
- * report `null` so a consumer can dismiss any floating affordance.
- */
+function clippedRangeForWhitespaceBoundarySpill(
+  node: HTMLElement,
+  range: Range,
+): Range | null {
+  if (
+    typeof range.intersectsNode !== "function" ||
+    !range.intersectsNode(node)
+  ) {
+    return null;
+  }
+
+  const clippedRange = range.cloneRange();
+  if (!node.contains(range.startContainer)) {
+    const leadingRange = range.cloneRange();
+    leadingRange.setEnd(node, 0);
+    if (
+      leadingRange.toString().trim().length > 0 ||
+      leadingRange
+        .cloneContents()
+        .querySelector(CLIPBOARD_REPLACED_CONTENT_SELECTOR) !== null
+    ) {
+      return null;
+    }
+    clippedRange.setStart(node, 0);
+  }
+  if (!node.contains(range.endContainer)) {
+    const trailingRange = range.cloneRange();
+    trailingRange.setStart(node, node.childNodes.length);
+    if (
+      trailingRange.toString().trim().length > 0 ||
+      trailingRange
+        .cloneContents()
+        .querySelector(CLIPBOARD_REPLACED_CONTENT_SELECTOR) !== null
+    ) {
+      return null;
+    }
+    clippedRange.setEnd(node, node.childNodes.length);
+  }
+
+  return clippedRange.toString().trim().length > 0 ? clippedRange : null;
+}
+
+function clipWhitespaceOnlyBoundarySpillForCopy(node: HTMLElement): boolean {
+  const selection = window.getSelection();
+  if (selection === null || selection.rangeCount === 0) return false;
+  const range = selection.getRangeAt(0);
+  if (
+    node.contains(range.startContainer) &&
+    node.contains(range.endContainer)
+  ) {
+    return false;
+  }
+  const clippedRange = clippedRangeForWhitespaceBoundarySpill(node, range);
+  if (clippedRange === null) return false;
+
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  range.setStart(clippedRange.startContainer, clippedRange.startOffset);
+  range.setEnd(clippedRange.endContainer, clippedRange.endOffset);
+  const clippedStartContainer = range.startContainer;
+  const clippedStartOffset = range.startOffset;
+  const clippedEndContainer = range.endContainer;
+  const clippedEndOffset = range.endOffset;
+
+  window.setTimeout(() => {
+    if (
+      anchorNode?.isConnected &&
+      focusNode?.isConnected &&
+      selection.rangeCount > 0
+    ) {
+      const liveRange = selection.getRangeAt(0);
+      if (
+        liveRange.startContainer !== clippedStartContainer ||
+        liveRange.startOffset !== clippedStartOffset ||
+        liveRange.endContainer !== clippedEndContainer ||
+        liveRange.endOffset !== clippedEndOffset
+      ) {
+        return;
+      }
+      selection.setBaseAndExtent(
+        anchorNode,
+        anchorOffset,
+        focusNode,
+        focusOffset,
+      );
+    }
+  }, 0);
+  return true;
+}
+
+interface SelectableProseInstance {
+  node: HTMLElement;
+  onSelectRef: {
+    readonly current:
+      | ((selection: MessageProseSelection | null) => void)
+      | undefined;
+  };
+  hadSelection: boolean;
+  pendingReportAnchor: SelectionAnchor | null;
+  lastPointerReleaseAnchor: SelectionAnchor | null;
+  multiClickTimer: number | null;
+}
+
+const proseInstances = new Set<SelectableProseInstance>();
+const instanceByNode = new Map<HTMLElement, SelectableProseInstance>();
+let sharedFrame: number | null = null;
+let pointerIsDown = false;
+let pointerUsesLiveSelectionRange = false;
+let pointerActiveInstance: SelectableProseInstance | null = null;
+let pointerStartPoint: SelectionAnchorPoint | null = null;
+
+function findInstanceContaining(
+  target: EventTarget | null,
+): SelectableProseInstance | null {
+  if (!(target instanceof Node)) return null;
+  let element = target instanceof Element ? target : target.parentElement;
+  while (element !== null) {
+    const instance = instanceByNode.get(element as HTMLElement);
+    if (instance !== undefined) return instance;
+    element = element.parentElement;
+  }
+  return null;
+}
+
+function reportInstanceSelection(instance: SelectableProseInstance): void {
+  const anchor = instance.pendingReportAnchor;
+  instance.pendingReportAnchor = null;
+  const next = readSelectionWithinNode(instance.node, anchor);
+  if (next === null && !instance.hadSelection) return;
+  instance.hadSelection = next !== null;
+  instance.onSelectRef.current?.(next);
+}
+
+function reportInstanceNull(instance: SelectableProseInstance): void {
+  instance.pendingReportAnchor = null;
+  if (!instance.hadSelection) return;
+  instance.hadSelection = false;
+  instance.onSelectRef.current?.(null);
+}
+
+function reportAllInstances(): void {
+  sharedFrame = null;
+  const selection = window.getSelection();
+  const range =
+    selection !== null && selection.rangeCount > 0
+      ? selection.getRangeAt(0)
+      : null;
+  const canPreFilter =
+    range !== null && typeof range.intersectsNode === "function";
+  for (const instance of proseInstances) {
+    if (instance.multiClickTimer !== null) continue;
+    if (
+      range === null ||
+      (canPreFilter && !range.intersectsNode(instance.node))
+    ) {
+      reportInstanceNull(instance);
+      continue;
+    }
+    reportInstanceSelection(instance);
+  }
+}
+
+function scheduleSharedReport(): void {
+  if (sharedFrame !== null || proseInstances.size === 0) return;
+  sharedFrame = window.requestAnimationFrame(reportAllInstances);
+}
+
+function cancelSharedFrame(): void {
+  if (sharedFrame === null) return;
+  window.cancelAnimationFrame(sharedFrame);
+  sharedFrame = null;
+}
+
+function cancelMultiClickTimer(instance: SelectableProseInstance): void {
+  if (instance.multiClickTimer === null) return;
+  window.clearTimeout(instance.multiClickTimer);
+  instance.multiClickTimer = null;
+}
+
+function scheduleInstanceWithAnchor(
+  instance: SelectableProseInstance,
+  anchor: SelectionAnchor | null,
+): void {
+  if (anchor !== null) {
+    instance.pendingReportAnchor = anchor;
+  }
+  scheduleSharedReport();
+}
+
+function scheduleInstanceAfterMultiClickDelay(
+  instance: SelectableProseInstance,
+  anchor: SelectionAnchor | null,
+): void {
+  cancelMultiClickTimer(instance);
+  instance.multiClickTimer = window.setTimeout(() => {
+    instance.multiClickTimer = null;
+    scheduleInstanceWithAnchor(instance, anchor);
+  }, MULTI_CLICK_SELECTION_REPORT_DELAY_MS);
+}
+
+function handleInstanceMultiClick(
+  instance: SelectableProseInstance,
+  event: MouseEvent,
+): void {
+  if (event.detail < 2) {
+    return;
+  }
+  const clickAnchor =
+    selectionAnchorFromPointerRelease(null, event) ??
+    instance.lastPointerReleaseAnchor;
+  if (event.detail === 2) {
+    scheduleInstanceAfterMultiClickDelay(instance, clickAnchor);
+    return;
+  }
+  cancelMultiClickTimer(instance);
+  scheduleInstanceWithAnchor(instance, clickAnchor);
+}
+
+function handleInstanceDoubleClick(instance: SelectableProseInstance): void {
+  scheduleInstanceAfterMultiClickDelay(
+    instance,
+    instance.lastPointerReleaseAnchor,
+  );
+}
+
+function handleSharedSelectionChange(): void {
+  if (pointerIsDown && !pointerUsesLiveSelectionRange) {
+    return;
+  }
+  scheduleSharedReport();
+}
+
+function handleSharedPointerDown(event: PointerEvent): void {
+  cancelSharedFrame();
+  for (const instance of proseInstances) {
+    cancelMultiClickTimer(instance);
+    instance.pendingReportAnchor = null;
+  }
+  pointerActiveInstance = findInstanceContaining(event.target);
+  pointerStartPoint =
+    pointerActiveInstance !== null ? anchorPointFromMouseEvent(event) : null;
+  pointerUsesLiveSelectionRange = usesLiveSelectionRange(event.pointerType);
+  pointerIsDown = true;
+}
+
+function handleSharedPointerRelease(event: PointerEvent | MouseEvent): void {
+  const instance = pointerActiveInstance;
+  pointerActiveInstance = null;
+  if (instance !== null) {
+    const anchor = selectionAnchorFromPointerRelease(pointerStartPoint, event);
+    if (anchor !== null) {
+      instance.lastPointerReleaseAnchor = anchor;
+      instance.pendingReportAnchor = anchor;
+    }
+  }
+  pointerIsDown = false;
+  pointerUsesLiveSelectionRange = false;
+  pointerStartPoint = null;
+  scheduleSharedReport();
+}
+
+function handleSharedPointerCancel(): void {
+  pointerActiveInstance = null;
+  pointerIsDown = false;
+  pointerUsesLiveSelectionRange = false;
+  pointerStartPoint = null;
+  scheduleSharedReport();
+}
+
+function handleSharedKeyUp(): void {
+  scheduleSharedReport();
+}
+
+function handleSharedCopy(): void {
+  const selection = window.getSelection();
+  if (selection === null || selection.rangeCount !== 1) return;
+  const range = selection.getRangeAt(0);
+  for (const instance of proseInstances) {
+    if (
+      typeof range.intersectsNode === "function" &&
+      range.intersectsNode(instance.node) &&
+      clipWhitespaceOnlyBoundarySpillForCopy(instance.node)
+    ) {
+      return;
+    }
+  }
+}
+
+function attachSharedDocumentListeners(): void {
+  document.addEventListener("pointerdown", handleSharedPointerDown, {
+    passive: true,
+  });
+  document.addEventListener("pointerup", handleSharedPointerRelease, {
+    passive: true,
+  });
+  document.addEventListener("pointercancel", handleSharedPointerCancel, {
+    passive: true,
+  });
+  document.addEventListener("mouseup", handleSharedPointerRelease);
+  document.addEventListener("selectionchange", handleSharedSelectionChange);
+  document.addEventListener("keyup", handleSharedKeyUp);
+  document.addEventListener("copy", handleSharedCopy);
+}
+
+function detachSharedDocumentListeners(): void {
+  document.removeEventListener("pointerdown", handleSharedPointerDown);
+  document.removeEventListener("pointerup", handleSharedPointerRelease);
+  document.removeEventListener("pointercancel", handleSharedPointerCancel);
+  document.removeEventListener("mouseup", handleSharedPointerRelease);
+  document.removeEventListener("selectionchange", handleSharedSelectionChange);
+  document.removeEventListener("keyup", handleSharedKeyUp);
+  document.removeEventListener("copy", handleSharedCopy);
+}
+
+function registerSelectableProseInstance(
+  instance: SelectableProseInstance,
+): void {
+  if (proseInstances.size === 0) {
+    attachSharedDocumentListeners();
+  }
+  proseInstances.add(instance);
+  instanceByNode.set(instance.node, instance);
+}
+
+function unregisterSelectableProseInstance(
+  instance: SelectableProseInstance,
+): void {
+  proseInstances.delete(instance);
+  instanceByNode.delete(instance.node);
+  cancelMultiClickTimer(instance);
+  if (pointerActiveInstance === instance) {
+    pointerActiveInstance = null;
+  }
+  if (proseInstances.size === 0) {
+    detachSharedDocumentListeners();
+    cancelSharedFrame();
+    pointerIsDown = false;
+    pointerUsesLiveSelectionRange = false;
+    pointerStartPoint = null;
+  }
+}
+
 export function SelectableMessageProse({
   children,
   className,
@@ -223,158 +534,33 @@ export function SelectableMessageProse({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-
-    let frame: number | null = null;
-    // Read pointer selections only after release so the floating menu does not
-    // block the cursor or chase the range while the user is still dragging.
-    // Only emit `null` once, after this node had reported a real selection, so
-    // N messages don't thrash a shared controller.
-    let hadSelection = false;
-    let pointerIsDown = false;
-    let pointerUsesLiveSelectionRange = false;
-    let pointerStartedInNode = false;
-    let pointerStartPoint: SelectionAnchorPoint | null = null;
-    let pendingReportAnchor: SelectionAnchor | null = null;
-    let lastPointerReleaseAnchor: SelectionAnchor | null = null;
-    let multiClickTimer: number | null = null;
-    const report = () => {
-      frame = null;
-      const anchor = pendingReportAnchor;
-      pendingReportAnchor = null;
-      const next = readSelectionWithinNode(nodeRef.current, anchor);
-      if (next === null && !hadSelection) return;
-      hadSelection = next !== null;
-      onSelectRef.current?.(next);
-    };
-    const cancelFrame = () => {
-      if (frame === null) return;
-      window.cancelAnimationFrame(frame);
-      frame = null;
-    };
-    const cancelMultiClickTimer = () => {
-      if (multiClickTimer === null) return;
-      window.clearTimeout(multiClickTimer);
-      multiClickTimer = null;
-    };
-    const schedule = () => {
-      if (frame !== null) return;
-      frame = window.requestAnimationFrame(report);
-    };
-    const scheduleWithAnchor = (anchor: SelectionAnchor | null) => {
-      if (anchor !== null) {
-        pendingReportAnchor = anchor;
-      }
-      schedule();
-    };
-    const scheduleFresh = (anchor: SelectionAnchor | null = null) => {
-      cancelMultiClickTimer();
-      cancelFrame();
-      scheduleWithAnchor(anchor);
-    };
-    const scheduleAfterMultiClickDelay = (
-      anchor: SelectionAnchor | null = null,
-    ) => {
-      cancelFrame();
-      cancelMultiClickTimer();
-      multiClickTimer = window.setTimeout(() => {
-        multiClickTimer = null;
-        scheduleWithAnchor(anchor);
-      }, MULTI_CLICK_SELECTION_REPORT_DELAY_MS);
-    };
-    const handleSelectionChange = () => {
-      // Mouse drag selections wait for release so the menu does not chase the
-      // cursor. Mobile long-press selection is finalized while the touch is
-      // still down, and iOS may cancel rather than release that pointer, so
-      // read touch/pen ranges as soon as Selection reports them.
-      if (pointerIsDown && !pointerUsesLiveSelectionRange) {
-        return;
-      }
-      if (multiClickTimer !== null) {
-        return;
-      }
-      schedule();
-    };
-    const handlePointerDown = (event: PointerEvent) => {
-      cancelMultiClickTimer();
-      cancelFrame();
-      pendingReportAnchor = null;
-      pointerStartedInNode = isEventTargetWithinNode(event, nodeRef.current);
-      pointerStartPoint = pointerStartedInNode
-        ? anchorPointFromMouseEvent(event)
-        : null;
-      pointerUsesLiveSelectionRange = usesLiveSelectionRange(event.pointerType);
-      pointerIsDown = true;
-    };
-    const handlePointerRelease = (event: PointerEvent | MouseEvent) => {
-      const anchor = pointerStartedInNode
-        ? selectionAnchorFromPointerRelease(pointerStartPoint, event)
-        : null;
-      if (anchor !== null) {
-        lastPointerReleaseAnchor = anchor;
-      }
-      pointerIsDown = false;
-      pointerUsesLiveSelectionRange = false;
-      pointerStartedInNode = false;
-      pointerStartPoint = null;
-      scheduleWithAnchor(anchor);
-    };
-    const handlePointerCancel = () => {
-      pointerIsDown = false;
-      pointerUsesLiveSelectionRange = false;
-      pointerStartedInNode = false;
-      pointerStartPoint = null;
-      schedule();
-    };
-    const handleMultiClick = (event: MouseEvent) => {
-      if (event.detail < 2) {
-        return;
-      }
-      const clickAnchor =
-        selectionAnchorFromPointerRelease(null, event) ??
-        lastPointerReleaseAnchor;
-      if (event.detail === 2) {
-        scheduleAfterMultiClickDelay(clickAnchor);
-        return;
-      }
-      // Multi-click selection can be finalized after pointerup. Replace any
-      // stale pointerup read with one explicitly tied to the completed click.
-      scheduleFresh(clickAnchor);
-    };
-    const handleDoubleClick = () => {
-      scheduleAfterMultiClickDelay(lastPointerReleaseAnchor);
-    };
     const node = nodeRef.current;
+    if (node === null) return;
 
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("pointerup", handlePointerRelease);
-    document.addEventListener("pointercancel", handlePointerCancel);
-    document.addEventListener("mouseup", handlePointerRelease);
-    document.addEventListener("selectionchange", handleSelectionChange);
-    document.addEventListener("keyup", schedule);
-    node?.addEventListener("click", handleMultiClick);
-    node?.addEventListener("dblclick", handleDoubleClick);
+    const instance: SelectableProseInstance = {
+      node,
+      onSelectRef,
+      hadSelection: false,
+      pendingReportAnchor: null,
+      lastPointerReleaseAnchor: null,
+      multiClickTimer: null,
+    };
+    const handleMultiClick = (event: MouseEvent) =>
+      handleInstanceMultiClick(instance, event);
+    const handleDoubleClick = () => handleInstanceDoubleClick(instance);
+
+    registerSelectableProseInstance(instance);
+    node.addEventListener("click", handleMultiClick);
+    node.addEventListener("dblclick", handleDoubleClick);
     return () => {
-      if (frame !== null) window.cancelAnimationFrame(frame);
-      cancelMultiClickTimer();
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("pointerup", handlePointerRelease);
-      document.removeEventListener("pointercancel", handlePointerCancel);
-      document.removeEventListener("mouseup", handlePointerRelease);
-      document.removeEventListener("selectionchange", handleSelectionChange);
-      document.removeEventListener("keyup", schedule);
-      node?.removeEventListener("click", handleMultiClick);
-      node?.removeEventListener("dblclick", handleDoubleClick);
+      node.removeEventListener("click", handleMultiClick);
+      node.removeEventListener("dblclick", handleDoubleClick);
+      unregisterSelectableProseInstance(instance);
     };
   }, []);
 
   return (
-    <div
-      ref={nodeRef}
-      className={className}
-      // Let compact-sidebar swipes begin over message prose, but give an
-      // expanded native text selection priority over the same touch sequence.
-      data-sidebar-swipe-selectable
-    >
+    <div ref={nodeRef} className={className} data-sidebar-swipe-selectable>
       {children}
     </div>
   );

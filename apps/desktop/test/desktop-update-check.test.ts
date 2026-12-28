@@ -2,10 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { BbDesktopVersionFeed } from "@bb/desktop-contract";
 import {
   createDesktopUpdateService,
-  DESKTOP_UPDATE_ACTIVE_MIN_INTERVAL_MS,
   DESKTOP_UPDATE_CHECK_TIMEOUT_MS,
   parseDesktopVersionFeed,
 } from "../src/desktop-update-check.js";
+import { DESKTOP_UPDATE_ACTIVE_MIN_INTERVAL_MS } from "../src/desktop-update-scheduler.js";
 
 const checkedAt = "2026-05-21T00:00:00.000Z";
 
@@ -41,9 +41,11 @@ function createFeedResponse(version: string): Response {
 describe("desktop update feed parsing", () => {
   it("accepts a valid desktop-version.json payload", () => {
     const result = parseDesktopVersionFeed({
+      channel: "latest",
       checkedAt,
       currentVersion: "0.0.1",
       payloadText: JSON.stringify(createFeed("0.0.2")),
+      platform: "macos",
     });
 
     expect(result.kind).toBe("valid");
@@ -83,9 +85,11 @@ describe("desktop update feed parsing", () => {
     };
 
     const result = parseDesktopVersionFeed({
+      channel: "latest",
       checkedAt,
       currentVersion: "0.0.1",
       payloadText: JSON.stringify(payload),
+      platform: "macos",
     });
 
     expect(result.kind).toBe("malformed");
@@ -93,19 +97,76 @@ describe("desktop update feed parsing", () => {
 
   it("rejects malformed JSON", () => {
     const result = parseDesktopVersionFeed({
+      channel: "latest",
       checkedAt,
       currentVersion: "0.0.1",
       payloadText: "{",
+      platform: "macos",
     });
 
     expect(result.kind).toBe("malformed");
   });
 
+  it("rejects a feed that describes another platform", () => {
+    const result = parseDesktopVersionFeed({
+      channel: "latest",
+      checkedAt,
+      currentVersion: "0.0.1",
+      payloadText: JSON.stringify({
+        ...createFeed("0.0.2"),
+        platform: "linux",
+      }),
+      platform: "macos",
+    });
+
+    expect(result.kind).toBe("malformed");
+    if (result.kind !== "malformed") {
+      throw new Error("Expected a cross-platform feed to be rejected");
+    }
+    expect(result.reason).toContain("another platform");
+  });
+
+  it("rejects a feed that describes another channel", () => {
+    const result = parseDesktopVersionFeed({
+      channel: "latest",
+      checkedAt,
+      currentVersion: "0.0.1",
+      payloadText: JSON.stringify({
+        ...createFeed("0.0.2"),
+        channel: "nightly",
+      }),
+      platform: "macos",
+    });
+
+    expect(result.kind).toBe("malformed");
+    if (result.kind !== "malformed") {
+      throw new Error("Expected a cross-channel feed to be rejected");
+    }
+    expect(result.reason).toContain("another channel");
+  });
+
+  it("accepts a Linux feed on a Linux build", () => {
+    const result = parseDesktopVersionFeed({
+      channel: "latest",
+      checkedAt,
+      currentVersion: "0.0.1",
+      payloadText: JSON.stringify({
+        ...createFeed("0.0.2"),
+        platform: "linux",
+      }),
+      platform: "linux",
+    });
+
+    expect(result.kind).toBe("valid");
+  });
+
   it("does not mark a lower feed version as an available update", () => {
     const result = parseDesktopVersionFeed({
+      channel: "latest",
       checkedAt,
       currentVersion: "0.0.2",
       payloadText: JSON.stringify(createFeed("0.0.1")),
+      platform: "macos",
     });
 
     expect(result.kind).toBe("valid");
@@ -137,12 +198,14 @@ describe("desktop update service", () => {
       throw new Error("network offline");
     };
     const service = createDesktopUpdateService({
+      channel: "latest",
       currentVersion: "0.0.1",
       enabled: true,
       feedUrl: "https://example.test/desktop-version.json",
       fetchImpl,
       logger: { warn() {} },
       now: () => nowMs,
+      platform: "macos",
     });
 
     const successfulInfo = await service.checkForUpdates();
@@ -195,12 +258,14 @@ describe("desktop update service", () => {
         });
       };
       const service = createDesktopUpdateService({
+        channel: "latest",
         currentVersion: "0.0.1",
         enabled: true,
         feedUrl: "https://example.test/desktop-version.json",
         fetchImpl,
         logger: { warn() {} },
         now: () => nowMs,
+        platform: "macos",
       });
 
       await service.checkForUpdates();
@@ -232,12 +297,14 @@ describe("desktop update service", () => {
       return createFeedResponse("0.0.2");
     };
     const service = createDesktopUpdateService({
+      channel: "latest",
       currentVersion: "0.0.1",
       enabled: true,
       feedUrl: "https://example.test/desktop-version.json",
       fetchImpl,
       logger: { warn() {} },
       now: () => nowMs,
+      platform: "macos",
     });
 
     const firstInfo = await service.checkAfterActive();
@@ -254,5 +321,18 @@ describe("desktop update service", () => {
     await service.checkAfterActive();
 
     expect(fetchCount).toBe(2);
+  });
+
+  it("reports the injected linux platform in its base info", () => {
+    const service = createDesktopUpdateService({
+      channel: "latest",
+      currentVersion: "0.0.1",
+      enabled: false,
+      feedUrl: "https://example.test/desktop-version.json",
+      logger: { warn() {} },
+      platform: "linux",
+    });
+
+    expect(service.getInfo().platform).toBe("linux");
   });
 });

@@ -1,5 +1,4 @@
 import { Buffer } from "node:buffer";
-import { setTimeout as delay } from "node:timers/promises";
 import { jsonValueSchema, type JsonObject, type JsonValue } from "@bb/domain";
 import {
   parseProviderModelConfig,
@@ -7,10 +6,15 @@ import {
 } from "@bb/config/inference-model";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { runLiveCommandAndWait } from "../hosts/live-command-wait.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
-import { backsHostDaemonAiServices } from "./host-daemon-ai-provider.js";
+import { AiServiceCallError } from "./ai-service-call.js";
+import type { AiServiceRegistration } from "./ai-service-registry.js";
+import {
+  INFERENCE_POLICY,
+  inferenceCompleteWithFallback,
+} from "./inference.js";
+import { Type } from "@earendil-works/pi-ai";
 
 interface TranscribeVoiceInputArgs {
   file: File;
@@ -21,10 +25,8 @@ type OptionalJsonValue = JsonValue | null | undefined;
 
 const OPENAI_TRANSCRIPTION_PROVIDER = "openai";
 const VOICE_TRANSCRIPTION_MAX_BYTES = 25 * 1024 * 1024;
-const CODEX_VOICE_TRANSCRIPTION_ATTEMPT_TIMEOUT_MS = 10_000;
-const CODEX_VOICE_TRANSCRIPTION_MAX_ATTEMPTS = 2;
-const CODEX_VOICE_TRANSCRIPTION_RETRY_DELAY_MS = 250;
-const OPENAI_VOICE_TRANSCRIPTION_TIMEOUT_MS = 10_000;
+const AI_SERVICE_VOICE_MAX_BYTES = 20 * 1024 * 1024;
+const voiceTranscriptionSchema = Type.Object({ text: Type.String() });
 
 function parseTranscriptionModel(model: string): ProviderModelInfo {
   return parseProviderModelConfig({
@@ -33,9 +35,15 @@ function parseTranscriptionModel(model: string): ProviderModelInfo {
   });
 }
 
-function isCodexVoiceTranscriptionAvailable(
+function voiceService(
   deps: LoggedWorkSessionDeps,
-): boolean {
+  modelInfo: ProviderModelInfo,
+): AiServiceRegistration | null {
+  const service = deps.aiServices.get(modelInfo.provider);
+  return service !== null && service.kinds.includes("voice") ? service : null;
+}
+
+function isPrimaryHostConnected(deps: LoggedWorkSessionDeps): boolean {
   try {
     requireConnectedPrimaryHostId(deps);
     return true;
@@ -48,11 +56,11 @@ export function resolveVoiceTranscriptionEnabled(
   deps: LoggedWorkSessionDeps,
 ): boolean {
   const modelInfo = parseTranscriptionModel(deps.config.transcriptionModel);
-  if (backsHostDaemonAiServices(modelInfo.provider)) {
-    return isCodexVoiceTranscriptionAvailable(deps);
-  }
   if (modelInfo.provider === OPENAI_TRANSCRIPTION_PROVIDER) {
     return deps.config.openAiApiKey.length > 0;
+  }
+  if (voiceService(deps, modelInfo) !== null) {
+    return isPrimaryHostConnected(deps);
   }
   return false;
 }
@@ -96,23 +104,6 @@ async function readJsonValue(response: Response): Promise<JsonValue | null> {
   }
 }
 
-function shouldTreatAsVoiceTimeout(error: Error): boolean {
-  return (
-    error instanceof ApiError &&
-    (error.body.code === "command_timeout" ||
-      error.body.code === "codex_request_timeout")
-  );
-}
-
-function shouldRetryCodexVoiceTranscription(error: Error): boolean {
-  return (
-    error instanceof ApiError &&
-    (error.body.code === "codex_rate_limited" ||
-      error.body.code === "codex_request_timeout" ||
-      error.body.code === "command_timeout")
-  );
-}
-
 function buildTranscriptionTimeoutError(): ApiError {
   return new ApiError(
     504,
@@ -131,74 +122,74 @@ function buildTranscriptionUnavailableError(): ApiError {
   );
 }
 
-async function transcribeWithCodexHostDaemon(
+async function transcribeWithAiService(
   deps: LoggedWorkSessionDeps,
+  service: AiServiceRegistration,
   modelInfo: ProviderModelInfo,
   args: TranscribeVoiceInputArgs,
 ): Promise<string> {
+  if (args.file.size > AI_SERVICE_VOICE_MAX_BYTES) {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      `Audio file exceeds the ${AI_SERVICE_VOICE_MAX_BYTES / (1024 * 1024)}MB limit for plugin-served transcription`,
+    );
+  }
   const hostId = requireConnectedPrimaryHostId(deps);
   const audioBase64 = Buffer.from(await args.file.arrayBuffer()).toString(
     "base64",
   );
-  const prompt = trimPrompt(args.prompt);
-  for (
-    let attempt = 1;
-    attempt <= CODEX_VOICE_TRANSCRIPTION_MAX_ATTEMPTS;
-    attempt += 1
-  ) {
-    try {
-      const result = await runLiveCommandAndWait(deps, {
-        hostId,
-        timeoutMs: CODEX_VOICE_TRANSCRIPTION_ATTEMPT_TIMEOUT_MS,
-        command: {
-          type: "codex.voice.transcribe",
-          model: modelInfo.modelId,
+  const prompt = trimPrompt(args.prompt) ?? "";
+  const transcriptionModel = `${modelInfo.provider}/${modelInfo.modelId}`;
+  const transcription = await inferenceCompleteWithFallback(deps, {
+    ...INFERENCE_POLICY.voiceTranscription,
+    complete: async (model, attemptPrompt, timeoutMs) => {
+      const attemptModel = parseTranscriptionModel(model);
+      const result = await service.transcribeVoice(
+        {
+          serviceId: service.id,
+          model: attemptModel.modelId,
           audioBase64,
           mimeType: args.file.type || "application/octet-stream",
           filename: args.file.name || "voice-input",
-          prompt,
-          timeoutMs: CODEX_VOICE_TRANSCRIPTION_ATTEMPT_TIMEOUT_MS,
+          prompt: trimPrompt(attemptPrompt),
+          timeoutMs,
         },
-      });
-      return result.text;
-    } catch (error) {
-      if (!(error instanceof Error)) {
-        throw error;
+        { hostId, timeoutMs: timeoutMs + INFERENCE_POLICY.hostRpcGraceMs },
+      );
+      if (!result.ok) {
+        throw new AiServiceCallError(service.id, result.code, result.message);
       }
-
-      if (!shouldRetryCodexVoiceTranscription(error)) {
-        throw error;
-      }
-
-      if (attempt < CODEX_VOICE_TRANSCRIPTION_MAX_ATTEMPTS) {
-        deps.logger.info(
-          {
-            attempt,
-            errorCode:
-              error instanceof ApiError ? error.body.code : error.name,
-            maxAttempts: CODEX_VOICE_TRANSCRIPTION_MAX_ATTEMPTS,
-            timeoutMs: CODEX_VOICE_TRANSCRIPTION_ATTEMPT_TIMEOUT_MS,
-          },
-          "Voice transcription failed transiently; retrying",
-        );
-        await delay(CODEX_VOICE_TRANSCRIPTION_RETRY_DELAY_MS);
-        continue;
-      }
-
-      if (shouldTreatAsVoiceTimeout(error)) {
-        throw buildTranscriptionTimeoutError();
-      }
-      if (
-        error instanceof ApiError &&
-        error.body.code === "codex_rate_limited"
-      ) {
-        throw buildTranscriptionUnavailableError();
-      }
-      throw error;
-    }
+      return { text: result.text };
+    },
+    fallbackModel: transcriptionModel,
+    label: "Voice transcription",
+    primaryModel: transcriptionModel,
+    prompt,
+    schema: voiceTranscriptionSchema,
+  }).catch((error: Error) => error);
+  if (!(transcription instanceof Error) && transcription) {
+    return transcription.text;
   }
-
-  throw buildTranscriptionTimeoutError();
+  if (!(transcription instanceof Error)) {
+    throw buildTranscriptionUnavailableError();
+  }
+  if (
+    (transcription instanceof AiServiceCallError &&
+      transcription.code === "timeout") ||
+    (transcription instanceof ApiError &&
+      transcription.body.code === "command_timeout")
+  ) {
+    throw buildTranscriptionTimeoutError();
+  }
+  if (
+    transcription instanceof AiServiceCallError &&
+    (transcription.code === "rate_limited" ||
+      transcription.code === "service_unavailable")
+  ) {
+    throw buildTranscriptionUnavailableError();
+  }
+  throw transcription;
 }
 
 async function transcribeWithOpenAi(
@@ -227,7 +218,7 @@ async function transcribeWithOpenAi(
   const timer = setTimeout(() => {
     timedOut = true;
     abortController.abort();
-  }, OPENAI_VOICE_TRANSCRIPTION_TIMEOUT_MS);
+  }, INFERENCE_POLICY.voiceTranscription.timeoutMs);
   timer.unref();
 
   let response: Response;
@@ -282,16 +273,17 @@ export async function transcribeVoiceInput(
   }
 
   const modelInfo = parseTranscriptionModel(deps.config.transcriptionModel);
-  if (backsHostDaemonAiServices(modelInfo.provider)) {
-    return transcribeWithCodexHostDaemon(deps, modelInfo, args);
-  }
   if (modelInfo.provider === OPENAI_TRANSCRIPTION_PROVIDER) {
     return transcribeWithOpenAi(deps, modelInfo, args);
+  }
+  const service = voiceService(deps, modelInfo);
+  if (service !== null) {
+    return transcribeWithAiService(deps, service, modelInfo, args);
   }
 
   throw new ApiError(
     501,
     "not_configured",
-    `Voice transcription provider "${modelInfo.provider}" is not supported`,
+    `No loaded plugin registers AI service "${modelInfo.provider}" for voice transcription`,
   );
 }

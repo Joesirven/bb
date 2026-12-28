@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
-  ownsModelPickerChord,
+  ownsModelPickerCycleChord,
+  ownsModelPickerToggleChord,
   resolveModelPickerToggle,
   type ModelPickerToggleInput,
 } from "./modelPickerToggle";
 
-// A focused, split, primary composer with the caret sitting inside it — the
-// simplest "open" case. Individual tests override just the fields they exercise.
 const base: ModelPickerToggleInput = {
   open: false,
   disabled: false,
@@ -15,6 +14,7 @@ const base: ModelPickerToggleInput = {
   isPrimaryComposer: true,
   caretInThisComposer: true,
   caretInOtherComposerOfPane: false,
+  editableOutsideComposer: false,
 };
 
 describe("resolveModelPickerToggle", () => {
@@ -36,8 +36,6 @@ describe("resolveModelPickerToggle", () => {
 
   it("closes only the focused pane's open picker", () => {
     expect(resolveModelPickerToggle({ ...base, open: true })).toBe("close");
-    // Focus is checked before close, so an unfocused pane's stale-open picker
-    // cannot swallow the chord away from the focused pane.
     expect(
       resolveModelPickerToggle({ ...base, open: true, isFocusedPane: false }),
     ).toBe("ignore");
@@ -54,7 +52,6 @@ describe("resolveModelPickerToggle", () => {
   });
 
   it("defers to a sibling composer the caret is actually in", () => {
-    // A side-chat caret toggles the side chat's picker, not the main one.
     expect(
       resolveModelPickerToggle({
         ...base,
@@ -65,15 +62,22 @@ describe("resolveModelPickerToggle", () => {
   });
 
   it("opens the focused split pane's primary composer when the caret is outside every composer", () => {
-    // Keyboard pane navigation leaves the caret off the text field.
     expect(
       resolveModelPickerToggle({ ...base, caretInThisComposer: false }),
     ).toBe("open");
   });
 
+  it("retains the split-pane fallback from unrelated editable controls", () => {
+    expect(
+      resolveModelPickerToggle({
+        ...base,
+        caretInThisComposer: false,
+        editableOutsideComposer: true,
+      }),
+    ).toBe("open");
+  });
+
   it("does NOT open a hidden secondary (side-chat) composer on the caret-outside fallback", () => {
-    // The regression the reviewer flagged: a mounted-but-hidden side chat
-    // must not win the fallback in a focused split pane.
     expect(
       resolveModelPickerToggle({
         ...base,
@@ -94,10 +98,8 @@ describe("resolveModelPickerToggle", () => {
   });
 });
 
-// The cycle chords (Alt+M / Alt+T) resolve through this same predicate, so the
-// toggle and the cycles can never disagree about which picker a chord addresses.
-describe("ownsModelPickerChord", () => {
-  it("agrees with the toggle on every scope decision", () => {
+describe("ownsModelPickerCycleChord", () => {
+  it("agrees with the toggle except for unrelated editable controls", () => {
     for (const open of [false, true]) {
       for (const overrides of [
         {},
@@ -109,29 +111,42 @@ describe("ownsModelPickerChord", () => {
         { caretInThisComposer: false, caretInOtherComposerOfPane: true },
       ]) {
         const input = { ...base, ...overrides, open };
-        expect(ownsModelPickerChord(input)).toBe(
-          resolveModelPickerToggle(input) !== "ignore",
+        expect(ownsModelPickerCycleChord(input)).toBe(
+          ownsModelPickerToggleChord(input),
         );
       }
     }
   });
 
-  // The popover portals out of the composer, so once it opens the caret is in
-  // neither composer. Without this rule the cycle chords would die on open.
+  it("leaves a closed picker's cycle chord to unrelated editable controls", () => {
+    expect(
+      ownsModelPickerCycleChord({
+        ...base,
+        caretInThisComposer: false,
+        editableOutsideComposer: true,
+      }),
+    ).toBe(false);
+  });
+
   it("owns the chord while the picker is open and the caret is nowhere", () => {
     expect(
-      ownsModelPickerChord({
+      ownsModelPickerCycleChord({
         ...base,
         open: true,
         isSplitPane: false,
         caretInThisComposer: false,
+        editableOutsideComposer: true,
       }),
     ).toBe(true);
   });
 
   it("still ignores an open picker in an unfocused pane", () => {
     expect(
-      ownsModelPickerChord({ ...base, open: true, isFocusedPane: false }),
+      ownsModelPickerCycleChord({
+        ...base,
+        open: true,
+        isFocusedPane: false,
+      }),
     ).toBe(false);
   });
 });

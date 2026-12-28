@@ -38,9 +38,6 @@ describe.sequential("custom provider models integration", () => {
         defaultReasoningEffort: "medium",
         isDefault: false,
       });
-      // The provider-reported default stays marked even if the provider
-      // catalog does not sort the default row first; custom models append at
-      // the end and never become the default.
       const defaultModel = models.find((model) => model.isDefault);
       expect(defaultModel).toBeDefined();
       expect(defaultModel?.model).not.toBe("claude-example-preview[1m]");
@@ -49,23 +46,30 @@ describe.sequential("custom provider models integration", () => {
       );
     }));
 
-  it("rejects custom models with an unknown provider on reload", () =>
+  it("skips custom models with an unknown provider on reload", () =>
     withHarness(async (harness) => {
+      await waitForHostConnected(harness.api, DEFAULT_TIMEOUT_MS);
+
       await fs.writeFile(
         formatBbAppConfigPath(harness.server.config.dataDir),
         `${JSON.stringify({
           customModels: [
-            { providerId: "not-a-provider", model: "claude-example-preview" },
+            { providerId: "not-a-provider", model: "typo-model" },
+            { providerId: "claude-code", model: "claude-example-preview" },
           ],
         })}\n`,
         "utf8",
       );
 
       const reloadResponse = await harness.api.system.config.reload.$post({});
-      expect(reloadResponse.status).toBe(422);
-      // The schema-level enum failure names the offending field path.
-      const body = await reloadResponse.text();
-      expect(body).toContain("customModels");
-      expect(body).toContain("providerId");
+      expect(reloadResponse.status).toBe(200);
+
+      const models = await getAvailableModels(harness.api, {
+        providerId: "claude-code",
+      });
+      expect(
+        models.some((model) => model.model === "claude-example-preview"),
+      ).toBe(true);
+      expect(models.some((model) => model.model === "typo-model")).toBe(false);
     }));
 });

@@ -1,27 +1,50 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   AvailableModel,
   PermissionMode,
   ProviderComposerAction,
   ProviderInfo,
+  ProviderModelCatalogScope,
   ReasoningLevel,
   ServiceTier,
 } from "@bb/domain";
 import type {
   CreateExecutionInputSources,
+  ExecutionInputFieldSource,
   ExistingThreadExecutionInputSources,
   SystemExecutionOptionsModelLoadError,
   SystemProvidersQuery,
 } from "@bb/server-contract";
+import {
+  PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+  GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID,
+} from "@bb/client-core";
 import type { PickerOption } from "@/components/pickers/OptionPicker";
-import { parseEnvironmentValue } from "@/components/pickers/environment-picker-value";
+import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
+import type { ProviderPickerOption } from "@/components/pickers/model-brand-prefix";
+import {
+  encodeProviderValue,
+  parseEnvironmentValue,
+} from "@/components/pickers/environment-picker-value";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { useRootComposeReuseEnvironment } from "@/lib/root-compose-selection";
 import { getProviderIconInfo } from "@/lib/provider-icon";
-import { REASONING_LABELS } from "@/lib/reasoning-labels";
-import { permissionModeRank, reconcileReasoningLevel } from "@bb/domain";
+import { fastServiceTierLabel } from "@/lib/reasoning-labels";
+import {
+  permissionModeRank,
+  providerModelCatalogDependsOnWorkspace,
+} from "@bb/domain";
 import { selectPrimaryHost, useHosts } from "./queries/host-queries";
 import {
+  useKnownProviderModelCatalogScope,
+  useSystemProviderStates,
   useSystemConfig,
   useSystemExecutionOptions,
 } from "./queries/system-queries";
@@ -32,6 +55,7 @@ import {
   usePromptBoxProviderPreference,
   usePromptBoxReasoningLevelPreference,
   usePromptBoxServiceTierPreference,
+  useSetPromptBoxProviderModelReasoningPreference,
 } from "./thread-creation-options/persisted-selection-fields";
 import {
   buildExecutionInputSources,
@@ -47,18 +71,20 @@ import {
   type UsePromptModelReasoningOptions,
   updateThreadPromptSelections,
 } from "./thread-creation-options/selection-state";
+import {
+  resolveModelCatalogSelection,
+  resolveModelReasoningLevel,
+} from "./thread-creation-options/model-catalog-selection";
 
 export { formatModelLabel, resolvePermissionModeSelection };
 
 const EMPTY_PROVIDERS: ProviderInfo[] = [];
 const EMPTY_COMPOSER_ACTIONS: ProviderComposerAction[] = [];
 
-const PRODUCT_DEFAULT_PROVIDER_ID = "codex";
-
 const DEFAULT_SUPPORTED_PERMISSION_MODES: readonly PermissionMode[] = ["full"];
 
 const PERMISSION_CEILING_REASON =
-  "Above this machine's permission limit. Change it in Settings → Machines.";
+  "Above the selected machine's permission limit. Change it in Settings → Machines.";
 
 type StringSelectionSetter = (value: string) => void;
 type ServiceTierSelectionSetter = (value: ServiceTier | undefined) => void;
@@ -66,11 +92,26 @@ type ReasoningLevelSelectionSetter = (value: ReasoningLevel) => void;
 type PermissionModeSelectionSetter = (value: PermissionMode) => void;
 type ClearSelectionHandler = () => void;
 
-export interface UseThreadCreationOptionsResult<TExecutionInputSources> {
+interface ModelReasoningSelection {
+  model: string;
+  reasoningLevel: ReasoningLevel;
+}
+
+interface ProviderModelReasoningSelection extends ModelReasoningSelection {
+  providerId: string;
+}
+
+type ProviderModelReasoningSelectionSetter = (
+  selection: ProviderModelReasoningSelection,
+) => void;
+
+interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   executionOptionsRouting: SystemProvidersQuery;
   selectedProviderId: string;
   setSelectedProviderId: StringSelectionSetter;
-  providerOptions: PickerOption<string>[];
+  setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
+  providers: readonly ProviderInfo[];
+  providerOptions: ProviderPickerOption[];
   hasMultipleProviders: boolean;
   selectedProviderDisplayName: string;
   selectedProviderComposerActions: readonly ProviderComposerAction[];
@@ -86,37 +127,51 @@ export interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   setEnvironmentSelectionValue: StringSelectionSetter;
   clearReuseEnvironment: ClearSelectionHandler;
   activeModel: AvailableModel | undefined;
-  modelOptions: PickerOption<string>[];
-  moreModelOptions: PickerOption<string>[];
+  modelOptions: ModelPickerOption[];
+  moreModelOptions: ModelPickerOption[];
   isLoadingModels: boolean;
   modelLoadFailed: boolean;
   modelLoadError: SystemExecutionOptionsModelLoadError | null;
+  modelCatalogIsVerified: boolean;
+  modelCatalogIsSettled: boolean;
   reasoningOptions: PickerOption<ReasoningLevel>[];
   permissionModeOptions: PickerOption<PermissionMode>[];
   supportsPermissionModeSelection: boolean;
+  permissionModeIsVerified: boolean;
   supportsServiceTier: boolean;
   serviceTierSupportByProvider: Record<string, boolean>;
+  serviceTierFastLabel: string;
   executionInputSources: TExecutionInputSources;
 }
 
 interface ResolveThreadCreationProviderRoutingArgs {
   environmentId?: string;
+  environmentHostId?: string;
   environmentSelectionValue: string;
+  modelCatalogScope?: ProviderModelCatalogScope;
   scope: "component-local" | "new-thread";
 }
 
-export function resolveThreadCreationProviderRouting({
+function resolveThreadCreationProviderRouting({
   environmentId,
+  environmentHostId,
   environmentSelectionValue,
+  modelCatalogScope,
   scope,
 }: ResolveThreadCreationProviderRoutingArgs): SystemProvidersQuery {
   if (scope === "component-local") {
-    return environmentId === undefined ? {} : { environmentId };
+    if (environmentId === undefined) {
+      return {};
+    }
+    if (
+      environmentHostId !== undefined &&
+      !providerModelCatalogDependsOnWorkspace(modelCatalogScope)
+    ) {
+      return { hostId: environmentHostId };
+    }
+    return { environmentId };
   }
   const parsed = parseEnvironmentValue(environmentSelectionValue);
-  if (parsed?.type === "host") {
-    return { hostId: parsed.hostId };
-  }
   if (parsed?.type === "reuse" && parsed.environmentId !== null) {
     return { environmentId: parsed.environmentId };
   }
@@ -125,14 +180,29 @@ export function resolveThreadCreationProviderRouting({
 
 const NO_MODEL_LOAD_ERROR: SystemExecutionOptionsModelLoadError | null = null;
 
-function sanitizeStoredEnvironmentValue(stored: string): string {
-  // Legacy guard: earlier iterations briefly persisted `reuse:<envId>` to
-  // localStorage. Treat any persisted reuse value as absent so the picker
-  // never resurrects a stale reuse selection across sessions.
-  if (!stored) return "";
-  const parsed = parseEnvironmentValue(stored);
-  if (parsed?.type === "reuse") return "";
+type InitialReadyProviderResolution =
+  | { status: "unresolved" }
+  | { status: "resolved"; providerId: string | null };
+
+const LEGACY_MANAGED_WORKTREE_VALUE = /^host:[^:]+:worktree$/;
+const LEGACY_HOST_LOCAL_VALUE = /^host:[^:]+:local$/;
+
+function migrateLegacyStoredEnvironmentValue(stored: string): string {
+  if (LEGACY_MANAGED_WORKTREE_VALUE.test(stored)) {
+    return encodeProviderValue(GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID);
+  }
+  if (LEGACY_HOST_LOCAL_VALUE.test(stored)) {
+    return encodeProviderValue(PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID);
+  }
   return stored;
+}
+
+export function sanitizeStoredEnvironmentValue(stored: string): string {
+  if (!stored) return "";
+  const migrated = migrateLegacyStoredEnvironmentValue(stored);
+  const parsed = parseEnvironmentValue(migrated);
+  if (parsed?.type === "reuse") return "";
+  return migrated;
 }
 
 export function useThreadCreationOptions(
@@ -142,17 +212,22 @@ export function useThreadCreationOptions(
   options?: UseNewThreadCreationOptions,
 ): UseThreadCreationOptionsResult<CreateExecutionInputSources>;
 export function useThreadCreationOptions(
+  options: UsePromptModelReasoningOptions,
+): UseThreadCreationOptionsResult<ScopedExecutionInputSources>;
+export function useThreadCreationOptions(
   options?: UsePromptModelReasoningOptions,
 ): UseThreadCreationOptionsResult<ScopedExecutionInputSources> {
   const {
     enabled = true,
     environmentId,
+    environmentHostId,
     initialEnvironmentSelectionValue,
     initialModel,
     initialProviderId,
     initialPermissionMode,
     initialReasoningLevel,
     initialServiceTier,
+    preferReadyProviderWhenUnset = false,
     preferenceProjectId,
     resolveProviderRouting,
     resetKey,
@@ -160,21 +235,16 @@ export function useThreadCreationOptions(
   } = options ?? {};
   const { setValue: setStoredProviderId, value: storedProviderId } =
     usePromptBoxProviderPreference();
-  const { setValue: setStoredSelectedModel, value: storedSelectedModel } =
-    usePromptBoxModelPreference();
+  const setStoredProviderModelReasoning =
+    useSetPromptBoxProviderModelReasoningPreference();
   const { setValue: setStoredServiceTier, value: storedServiceTier } =
     usePromptBoxServiceTierPreference();
-  const { setValue: setStoredReasoningLevel, value: storedReasoningLevel } =
-    usePromptBoxReasoningLevelPreference();
   const { setValue: setStoredPermissionMode, value: storedPermissionMode } =
     usePromptBoxPermissionModePreference();
   const {
     setValue: setStoredEnvironmentSelectionValue,
     value: storedEnvironmentSelectionValue,
   } = usePromptBoxEnvironmentPreference(preferenceProjectId);
-  // Reuse env values are intentionally NEVER persisted to localStorage —
-  // they represent a transient "create one thread in this worktree" intent,
-  // not a project default.
   const [rootComposeReuseValue, setRootComposeReuseValue] =
     useRootComposeReuseEnvironment();
   const [threadSelections, setThreadSelections] =
@@ -188,6 +258,13 @@ export function useThreadCreationOptions(
         initialServiceTier,
       }),
     );
+  const [initialReadyProvider, setInitialReadyProvider] =
+    useState<InitialReadyProviderResolution>({ status: "unresolved" });
+  const localProviderSelectionsRef = useRef<
+    Map<string, ModelReasoningSelection>
+  >(new Map());
+  const [localProvidersUsingDefaults, setLocalProvidersUsingDefaults] =
+    useState<ReadonlySet<string>>(() => new Set());
   const touchedThreadFieldsRef = useRef<Set<ThreadPromptField>>(new Set());
   const threadResetKeyRef = useRef<string | number | null | undefined>(
     resetKey,
@@ -215,10 +292,6 @@ export function useThreadCreationOptions(
   );
   const renderedThreadSelections = useMemo(() => {
     if (!usesLocalThreadSelections) {
-      // New-thread scope writes user picks to atoms, never to `threadSelections`,
-      // so the useState seed cannot reflect late-arriving project defaults.
-      // Track `nextThreadSelections` directly — the seed becomes the empty
-      // baseline before any initial values resolve, and updates as they do.
       return nextThreadSelections;
     }
     if (threadResetKeyRef.current !== resetKey) {
@@ -236,18 +309,12 @@ export function useThreadCreationOptions(
     usesLocalThreadSelections,
   ]);
 
-  const rawSelectedProviderId = usesStoredCreateSelections
+  const selectedProviderIdBeforeReadyFallback = usesStoredCreateSelections
     ? storedProviderId || renderedThreadSelections.selectedProviderId
     : renderedThreadSelections.selectedProviderId;
-  const rawSelectedModel = usesStoredCreateSelections
-    ? storedSelectedModel || renderedThreadSelections.selectedModel
-    : renderedThreadSelections.selectedModel;
   const rawServiceTier = usesStoredCreateSelections
     ? storedServiceTier || renderedThreadSelections.serviceTier
     : renderedThreadSelections.serviceTier;
-  const rawReasoningLevel = usesStoredCreateSelections
-    ? storedReasoningLevel || renderedThreadSelections.reasoningLevel
-    : renderedThreadSelections.reasoningLevel;
   const rawPermissionMode = usesStoredCreateSelections
     ? storedPermissionMode || renderedThreadSelections.permissionMode
     : renderedThreadSelections.permissionMode;
@@ -257,17 +324,63 @@ export function useThreadCreationOptions(
         sanitizeStoredEnvironmentValue(storedEnvironmentSelectionValue))
       : renderedThreadSelections.environmentSelectionValue;
 
-  // --- Provider selection ---
+  const knownModelCatalogScope = useKnownProviderModelCatalogScope(
+    selectedProviderIdBeforeReadyFallback,
+  );
   const executionOptionsQueryEnabled = enabled;
   const executionOptionsRouting = resolveProviderRouting
     ? resolveProviderRouting(rawEnvironmentSelectionValue)
     : resolveThreadCreationProviderRouting({
         environmentId,
+        environmentHostId,
         environmentSelectionValue: rawEnvironmentSelectionValue,
+        ...(knownModelCatalogScope === undefined
+          ? {}
+          : { modelCatalogScope: knownModelCatalogScope }),
         scope,
       });
+  const canResolveReadyProvider =
+    executionOptionsQueryEnabled &&
+    scope === "new-thread" &&
+    preferReadyProviderWhenUnset &&
+    selectedProviderIdBeforeReadyFallback.length === 0;
+  const shouldResolveReadyProvider =
+    canResolveReadyProvider && initialReadyProvider.status === "unresolved";
+  const providerStatesQuery = useSystemProviderStates({
+    enabled: shouldResolveReadyProvider,
+    ...executionOptionsRouting,
+    poll: false,
+  });
+  const queriedReadyProviderId = shouldResolveReadyProvider
+    ? providerStatesQuery.data?.providers.find(
+        (provider) => provider.status === "ready",
+      )?.providerId
+    : undefined;
+  const readyProviderId =
+    initialReadyProvider.status === "resolved"
+      ? (initialReadyProvider.providerId ?? undefined)
+      : queriedReadyProviderId;
+  useEffect(() => {
+    if (!shouldResolveReadyProvider || providerStatesQuery.isPending) {
+      return;
+    }
+    setInitialReadyProvider((current) =>
+      current.status === "resolved"
+        ? current
+        : {
+            status: "resolved",
+            providerId: queriedReadyProviderId ?? null,
+          },
+    );
+  }, [
+    providerStatesQuery.isPending,
+    queriedReadyProviderId,
+    shouldResolveReadyProvider,
+  ]);
+  const rawSelectedProviderId =
+    selectedProviderIdBeforeReadyFallback || readyProviderId || "";
   const executionOptionsProviderId = executionOptionsQueryEnabled
-    ? rawSelectedProviderId || PRODUCT_DEFAULT_PROVIDER_ID
+    ? rawSelectedProviderId || undefined
     : undefined;
   const executionOptionsQuery = useSystemExecutionOptions({
     enabled: executionOptionsQueryEnabled,
@@ -278,21 +391,30 @@ export function useThreadCreationOptions(
   const systemConfig = useSystemConfig();
   const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
   const isLoadingModels =
-    executionOptionsQueryEnabled && executionOptionsQuery.isLoading;
+    executionOptionsQueryEnabled &&
+    (executionOptionsQuery.isLoading ||
+      (executionOptionsQuery.isPlaceholderData &&
+        (executionOptionsQuery.data?.models.length ?? 0) === 0));
   const modelLoadError =
     executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
   const modelLoadFailed =
     executionOptionsQuery.isError || modelLoadError !== null;
-  // Preloaded placeholder rows and the server's probe-failure fallback are both
-  // provisional catalogs. Only a successful probe proves a stored model is gone,
-  // so recovery is gated on the catalog being verified. Placeholder data is not
-  // a failure, so it deliberately stays out of `modelLoadFailed`.
-  const modelCatalogIsUnverified =
-    modelLoadError !== null || executionOptionsQuery.isPlaceholderData;
+  const modelCatalogIsVerified =
+    executionOptionsQuery.data !== undefined &&
+    !executionOptionsQuery.isPlaceholderData &&
+    !executionOptionsQuery.isError &&
+    modelLoadError === null;
+  const modelCatalogIsSettled =
+    !executionOptionsQueryEnabled ||
+    executionOptionsQuery.isError ||
+    (executionOptionsQuery.data !== undefined &&
+      !executionOptionsQuery.isPlaceholderData);
+  const permissionModeIsVerified =
+    executionOptionsQuery.data !== undefined &&
+    !executionOptionsQuery.isPlaceholderData &&
+    !executionOptionsQuery.isError;
   const hasMultipleProviders = providers.length >= 2;
 
-  // Resolve the effective provider: use selectedProviderId if it matches a known
-  // provider, otherwise fall back to the first provider in the list.
   const effectiveProviderId = useMemo(() => {
     if (
       rawSelectedProviderId &&
@@ -303,17 +425,49 @@ export function useThreadCreationOptions(
     return providers[0]?.id ?? "";
   }, [providers, rawSelectedProviderId]);
 
+  const { setValue: setStoredSelectedModel, value: storedSelectedModel } =
+    usePromptBoxModelPreference(effectiveProviderId);
+  const { setValue: setStoredReasoningLevel, value: storedReasoningLevel } =
+    usePromptBoxReasoningLevelPreference(effectiveProviderId);
+  const effectiveProviderMatchesInitialProvider =
+    effectiveProviderId.length > 0 &&
+    effectiveProviderId === renderedThreadSelections.selectedProviderId;
+  const rawSelectedModel = usesStoredCreateSelections
+    ? storedSelectedModel ||
+      (effectiveProviderMatchesInitialProvider
+        ? renderedThreadSelections.selectedModel
+        : "")
+    : renderedThreadSelections.selectedModel;
+  const preferredReasoningLevel: ReasoningLevel | undefined =
+    usesStoredCreateSelections
+      ? storedReasoningLevel ||
+        (effectiveProviderMatchesInitialProvider
+          ? initialReasoningLevel
+          : undefined)
+      : localProvidersUsingDefaults.has(effectiveProviderId)
+        ? undefined
+        : renderedThreadSelections.reasoningLevel;
+
   const selectedProviderInfo = useMemo(
     () => providers.find((p) => p.id === effectiveProviderId),
     [effectiveProviderId, providers],
   );
 
   const providerOptions = useMemo(
-    (): PickerOption<string>[] =>
+    (): ProviderPickerOption[] =>
       providers.map((p) => ({
         value: p.id,
         label: p.displayName,
-        icon: getProviderIconInfo(p.id, p.logoUrl ?? null)?.icon,
+        icon: getProviderIconInfo("agent", p.id, p)?.icon,
+        ...(p.strings?.brandPrefix === undefined
+          ? {}
+          : { brandPrefix: p.strings.brandPrefix }),
+        ...(p.strings?.planModeCopy === undefined
+          ? {}
+          : { planModeCopy: p.strings.planModeCopy }),
+        ...(p.strings?.installUrl === undefined
+          ? {}
+          : { installUrl: p.strings.installUrl }),
       })),
     [providers],
   );
@@ -324,15 +478,10 @@ export function useThreadCreationOptions(
 
   const supportsServiceTier =
     activeProviderCapabilities?.supportsServiceTier ?? false;
-  const supportedPermissionModes: readonly PermissionMode[] =
-    activeProviderCapabilities?.supportedPermissionModes ??
+  const permissionModes: readonly PermissionMode[] =
+    activeProviderCapabilities?.permissionModes ??
     DEFAULT_SUPPORTED_PERMISSION_MODES;
-  const supportsPermissionModeSelection = supportedPermissionModes.length > 1;
-  // The machine's permission limit (Settings → Machines). Modes above it stay
-  // listed but unselectable, so the picker never offers a mode the server
-  // would resolve back down. Before the routed answer lands (cold load, or the
-  // Claude preload placeholder) the cached machine list stands in, so the
-  // picker never briefly offers a mode this machine has already ruled out.
+  const supportsPermissionModeSelection = permissionModes.length > 1;
   const routedHostCeiling = useMemo(() => {
     const hosts = hostsQuery.data;
     if (!hosts) return null;
@@ -356,16 +505,16 @@ export function useThreadCreationOptions(
     routedCeiling ?? routedHostCeiling ?? "full";
   const allowedPermissionModes = useMemo(
     () =>
-      supportedPermissionModes.filter(
+      permissionModes.filter(
         (mode) =>
           permissionModeRank(mode) <= permissionModeRank(permissionCeiling),
       ),
-    [permissionCeiling, supportedPermissionModes],
+    [permissionCeiling, permissionModes],
   );
   const permissionModeOptions = useMemo(
     () =>
       PERMISSION_MODE_OPTIONS.filter((option) =>
-        supportedPermissionModes.includes(option.value),
+        permissionModes.includes(option.value),
       ).map((option) =>
         permissionModeRank(option.value) > permissionModeRank(permissionCeiling)
           ? {
@@ -375,7 +524,7 @@ export function useThreadCreationOptions(
             }
           : option,
       ),
-    [permissionCeiling, supportedPermissionModes],
+    [permissionCeiling, permissionModes],
   );
 
   const serviceTierSupportByProvider = useMemo(() => {
@@ -386,177 +535,58 @@ export function useThreadCreationOptions(
     }
     return supportByProvider;
   }, [providers]);
+  const serviceTierFastLabel = fastServiceTierLabel(selectedProviderInfo);
 
-  // Pi model ids gained a provider prefix, so a thread can hold
-  // `deepseek/deepseek-v4-flash` where the catalog now lists
-  // `openrouter/deepseek/deepseek-v4-flash`. Re-point the stored selection at
-  // that row, otherwise the recovery path below falls back to the catalog
-  // default and the next message persists it, which permanently moves the
-  // thread to another model and another vendor. Only a unique match is safe:
-  // two providers can serve one id, and the stored string does not say which
-  // one was meant.
-  const selectedModelSelection = useMemo(() => {
-    if (!rawSelectedModel) return rawSelectedModel;
-    const catalog = [
-      ...(executionOptionsQuery.data?.models ?? []),
-      ...(executionOptionsQuery.data?.selectedOnlyModels ?? []),
-    ];
-    if (catalog.some((model) => model.model === rawSelectedModel)) {
-      return rawSelectedModel;
-    }
-    const prefixed = catalog.filter((model) =>
-      model.model.endsWith(`/${rawSelectedModel}`),
-    );
-    return prefixed.length === 1 ? prefixed[0].model : rawSelectedModel;
-  }, [
-    executionOptionsQuery.data?.models,
-    executionOptionsQuery.data?.selectedOnlyModels,
-    rawSelectedModel,
-  ]);
-
-  // Merge the user's currently-stored selection from the selected-only pool
-  // when it isn't in the active list. This preserves a previously-selected
-  // model after it has been retired so the picker can render its label and
-  // the user isn't silently moved to a different model.
-  const availableModels = useMemo(() => {
-    const activeModels = executionOptionsQuery.data?.models ?? [];
-    if (!selectedModelSelection) return activeModels;
-    if (activeModels.some((model) => model.model === selectedModelSelection)) {
-      return activeModels;
-    }
-    const selectedOnly = executionOptionsQuery.data?.selectedOnlyModels ?? [];
-    const match = selectedOnly.find(
-      (model) => model.model === selectedModelSelection,
-    );
-    return match ? [match, ...activeModels] : activeModels;
-  }, [
-    executionOptionsQuery.data?.models,
-    executionOptionsQuery.data?.selectedOnlyModels,
-    selectedModelSelection,
-  ]);
-  const selectedModel = useMemo(() => {
-    // An unverified catalog (discovery error, or preloaded placeholder rows) is
-    // temporary: keep an existing explicit selection instead of treating a
-    // partial/provisional catalog as proof that it disappeared. Once discovery
-    // succeeds, absence is definitive and the catalog default becomes a recovery
-    // selection.
-    if (modelCatalogIsUnverified && selectedModelSelection) {
-      return selectedModelSelection;
-    }
-    if (availableModels.length === 0) {
-      return selectedModelSelection;
-    }
-    if (
-      availableModels.some((model) => model.model === selectedModelSelection)
-    ) {
-      return selectedModelSelection;
-    }
-    return (
-      availableModels.find((model) => model.isDefault)?.model ??
-      availableModels[0].model
-    );
-  }, [availableModels, modelCatalogIsUnverified, selectedModelSelection]);
-  // True when the stored string is not what will run: either the model is gone
-  // and the catalog default replaces it, or a prefix-free Pi id resolved to its
-  // canonical row. Both cases send the model explicitly, so the stored value
-  // catches up with what the turn actually used.
-  const isUnavailableModelRecovery =
-    !modelCatalogIsUnverified &&
-    rawSelectedModel.length > 0 &&
-    selectedModel !== rawSelectedModel;
-
-  const modelOptions = useMemo(
-    (): PickerOption<string>[] =>
-      availableModels.map((model) => ({
-        value: model.model,
-        label: formatModelLabel(model.displayName || model.model),
-      })),
-    [availableModels],
-  );
-
-  // Models behind the picker's collapsed "More models" section. A promoted
-  // current selection already lives in `availableModels`, so it is excluded
-  // here rather than listed twice.
-  const moreModelOptions = useMemo(
-    (): PickerOption<string>[] =>
-      (executionOptionsQuery.data?.selectedOnlyModels ?? [])
-        .filter(
-          (model) =>
-            !availableModels.some((active) => active.model === model.model),
-        )
-        .map((model) => ({
-          value: model.model,
-          label: formatModelLabel(model.displayName || model.model),
-        })),
-    [executionOptionsQuery.data?.selectedOnlyModels, availableModels],
-  );
-
-  const activeModel = useMemo(
+  const {
+    selectedModel,
+    activeModel,
+    modelOptions,
+    moreModelOptions,
+    reasoningLevel,
+    reasoningOptions,
+    isUnavailableModelRecovery,
+  } = useMemo(
     () =>
-      availableModels.find((model) => model.model === selectedModel) ??
-      availableModels.find((model) => model.isDefault) ??
-      availableModels[0],
-    [availableModels, selectedModel],
+      resolveModelCatalogSelection({
+        models: executionOptionsQuery.data?.models ?? [],
+        selectedOnlyModels:
+          executionOptionsQuery.data?.selectedOnlyModels ?? [],
+        selectedModel: rawSelectedModel,
+        preferredReasoningLevel,
+        provider: selectedProviderInfo,
+        catalogIsVerified: modelCatalogIsVerified,
+        formatModelLabel,
+      }),
+    [
+      executionOptionsQuery.data?.models,
+      executionOptionsQuery.data?.selectedOnlyModels,
+      modelCatalogIsVerified,
+      preferredReasoningLevel,
+      rawSelectedModel,
+      selectedProviderInfo,
+    ],
   );
-
-  const reasoningOptions = useMemo((): PickerOption<ReasoningLevel>[] => {
-    if (!activeModel) {
-      return [];
-    }
-
-    const options: PickerOption<ReasoningLevel>[] = [];
-    const seen = new Set<ReasoningLevel>();
-    const efforts = activeModel.supportedReasoningEfforts;
-
-    for (const effort of efforts) {
-      if (seen.has(effort.reasoningEffort)) continue;
-      seen.add(effort.reasoningEffort);
-      options.push({
-        value: effort.reasoningEffort,
-        label: REASONING_LABELS[effort.reasoningEffort],
-      });
-    }
-
-    if (options.length === 0) {
-      return [];
-    }
-
-    return options;
-  }, [activeModel]);
   const serviceTier = useMemo(
     () => (supportsServiceTier ? rawServiceTier : undefined),
     [rawServiceTier, supportsServiceTier],
   );
-  const reasoningLevel = useMemo(() => {
-    if (reasoningOptions.length === 0) {
-      return rawReasoningLevel;
-    }
-    // Carry the user's previous reasoning level across model switches when
-    // the new model supports it; otherwise pick the closest supported level
-    // (tie-break upward). See reconcileReasoningLevel in @bb/domain for the policy.
-    return reconcileReasoningLevel(
-      rawReasoningLevel,
-      reasoningOptions.map((option) => option.value),
-    );
-  }, [rawReasoningLevel, reasoningOptions]);
 
   const permissionMode = resolvePermissionModeSelection({
     rawPermissionMode,
-    // A stored preference above the machine's limit shows as the mode that
-    // will actually run, not the one that would be resolved away.
-    supportedPermissionModes:
+    permissionModes:
       allowedPermissionModes.length > 0
         ? allowedPermissionModes
-        : supportedPermissionModes,
+        : permissionModes,
   });
   const environmentSelectionValue = rawEnvironmentSelectionValue;
-  // A resetKey change clears touched fields in a layout effect, which runs
-  // after this render's provenance is computed. Treat the pending reset as
-  // "nothing touched" here — the same render-time rule
-  // `renderedThreadSelections` applies — so the reset render never reports
-  // stale explicit provenance.
   const touchedFieldsPendingReset =
     usesLocalThreadSelections && threadResetKeyRef.current !== resetKey;
+  const effectiveInitialProviderSource: ExecutionInputFieldSource | undefined =
+    canResolveReadyProvider &&
+    readyProviderId !== undefined &&
+    effectiveProviderId === readyProviderId
+      ? "client-preference"
+      : undefined;
   const executionInputSources = useMemo(
     () =>
       buildExecutionInputSources({
@@ -568,6 +598,7 @@ export function useThreadCreationOptions(
           permissionMode,
         },
         forceExplicitModel: isUnavailableModelRecovery,
+        initialProviderSource: effectiveInitialProviderSource,
         scope,
         storedValues: {
           selectedProviderId: storedProviderId,
@@ -582,6 +613,7 @@ export function useThreadCreationOptions(
       }),
     [
       effectiveProviderId,
+      effectiveInitialProviderSource,
       isUnavailableModelRecovery,
       permissionMode,
       reasoningLevel,
@@ -602,6 +634,8 @@ export function useThreadCreationOptions(
     if (threadResetKeyRef.current !== resetKey) {
       threadResetKeyRef.current = resetKey;
       touchedThreadFieldsRef.current = new Set();
+      localProviderSelectionsRef.current = new Map();
+      setLocalProvidersUsingDefaults(new Set());
       setThreadSelections(nextThreadSelections);
       return;
     }
@@ -618,39 +652,160 @@ export function useThreadCreationOptions(
     (value: string) => {
       touchedThreadFieldsRef.current.add("selectedProviderId");
       if (usesStoredCreateSelections) {
+        if (effectiveProviderId.length > 0) {
+          setStoredSelectedModel(selectedModel);
+          setStoredReasoningLevel(reasoningLevel);
+        }
         setStoredProviderId(value);
         return;
       }
-      setThreadSelections((currentSelections) =>
-        updateThreadPromptSelections({
-          currentSelections,
-          field: "selectedProviderId",
-          value,
-        }),
-      );
-      // Don't eagerly reset the model here — the effect that watches
-      // derived values will fall back to the default if the current
-      // selection isn't in the new provider's model list.
+      touchedThreadFieldsRef.current.add("selectedModel");
+      touchedThreadFieldsRef.current.add("reasoningLevel");
+      if (effectiveProviderId.length > 0) {
+        localProviderSelectionsRef.current.set(effectiveProviderId, {
+          model: selectedModel,
+          reasoningLevel,
+        });
+      }
+      const rememberedSelection = localProviderSelectionsRef.current.get(value);
+      setLocalProvidersUsingDefaults((current) => {
+        const next = new Set(current);
+        if (rememberedSelection) {
+          next.delete(value);
+        } else {
+          next.add(value);
+        }
+        return next;
+      });
+      setThreadSelections((currentSelections) => ({
+        ...currentSelections,
+        selectedProviderId: value,
+        selectedModel: rememberedSelection?.model ?? "",
+        reasoningLevel:
+          rememberedSelection?.reasoningLevel ??
+          currentSelections.reasoningLevel,
+      }));
     },
-    [setStoredProviderId, usesStoredCreateSelections],
+    [
+      effectiveProviderId,
+      reasoningLevel,
+      selectedModel,
+      setStoredReasoningLevel,
+      setStoredSelectedModel,
+      setStoredProviderId,
+      usesStoredCreateSelections,
+    ],
+  );
+
+  const setProviderModelReasoning = useCallback(
+    ({
+      providerId,
+      model,
+      reasoningLevel: nextReasoningLevel,
+    }: ProviderModelReasoningSelection) => {
+      touchedThreadFieldsRef.current.add("selectedProviderId");
+      touchedThreadFieldsRef.current.add("selectedModel");
+      touchedThreadFieldsRef.current.add("reasoningLevel");
+      if (usesStoredCreateSelections) {
+        if (
+          effectiveProviderId.length > 0 &&
+          effectiveProviderId !== providerId
+        ) {
+          setStoredSelectedModel(selectedModel);
+          setStoredReasoningLevel(reasoningLevel);
+        }
+        setStoredProviderModelReasoning({
+          providerId,
+          model,
+          reasoningLevel: nextReasoningLevel,
+        });
+        setStoredProviderId(providerId);
+        return;
+      }
+      if (
+        effectiveProviderId.length > 0 &&
+        effectiveProviderId !== providerId
+      ) {
+        localProviderSelectionsRef.current.set(effectiveProviderId, {
+          model: selectedModel,
+          reasoningLevel,
+        });
+      }
+      localProviderSelectionsRef.current.set(providerId, {
+        model,
+        reasoningLevel: nextReasoningLevel,
+      });
+      setLocalProvidersUsingDefaults((current) => {
+        if (!current.has(providerId)) return current;
+        const next = new Set(current);
+        next.delete(providerId);
+        return next;
+      });
+      setThreadSelections((currentSelections) => ({
+        ...currentSelections,
+        selectedProviderId: providerId,
+        selectedModel: model,
+        reasoningLevel: nextReasoningLevel,
+      }));
+    },
+    [
+      effectiveProviderId,
+      reasoningLevel,
+      selectedModel,
+      setStoredProviderId,
+      setStoredProviderModelReasoning,
+      setStoredReasoningLevel,
+      setStoredSelectedModel,
+      usesStoredCreateSelections,
+    ],
   );
 
   const setSelectedModel = useCallback(
     (value: string) => {
       touchedThreadFieldsRef.current.add("selectedModel");
+      const nextModel =
+        executionOptionsQuery.data?.models.find(
+          (model) => model.model === value,
+        ) ??
+        executionOptionsQuery.data?.selectedOnlyModels.find(
+          (model) => model.model === value,
+        );
+      const nextReasoningLevel = resolveModelReasoningLevel(
+        nextModel,
+        reasoningLevel,
+      );
       if (usesStoredCreateSelections) {
-        setStoredSelectedModel(value);
+        setStoredProviderModelReasoning({
+          providerId: effectiveProviderId,
+          model: value,
+          reasoningLevel: nextReasoningLevel,
+        });
         return;
       }
-      setThreadSelections((currentSelections) =>
-        updateThreadPromptSelections({
-          currentSelections,
-          field: "selectedModel",
-          value,
-        }),
-      );
+      setLocalProvidersUsingDefaults((current) => {
+        if (!current.has(effectiveProviderId)) return current;
+        const next = new Set(current);
+        next.delete(effectiveProviderId);
+        return next;
+      });
+      localProviderSelectionsRef.current.set(effectiveProviderId, {
+        model: value,
+        reasoningLevel: nextReasoningLevel,
+      });
+      setThreadSelections((currentSelections) => ({
+        ...currentSelections,
+        selectedModel: value,
+        reasoningLevel: nextReasoningLevel,
+      }));
     },
-    [setStoredSelectedModel, usesStoredCreateSelections],
+    [
+      effectiveProviderId,
+      executionOptionsQuery.data?.models,
+      executionOptionsQuery.data?.selectedOnlyModels,
+      reasoningLevel,
+      setStoredProviderModelReasoning,
+      usesStoredCreateSelections,
+    ],
   );
   const setServiceTier = useCallback(
     (value: ServiceTier | undefined) => {
@@ -676,6 +831,16 @@ export function useThreadCreationOptions(
         setStoredReasoningLevel(value);
         return;
       }
+      setLocalProvidersUsingDefaults((current) => {
+        if (!current.has(effectiveProviderId)) return current;
+        const next = new Set(current);
+        next.delete(effectiveProviderId);
+        return next;
+      });
+      localProviderSelectionsRef.current.set(effectiveProviderId, {
+        model: selectedModel,
+        reasoningLevel: value,
+      });
       setThreadSelections((currentSelections) =>
         updateThreadPromptSelections({
           currentSelections,
@@ -684,7 +849,12 @@ export function useThreadCreationOptions(
         }),
       );
     },
-    [setStoredReasoningLevel, usesStoredCreateSelections],
+    [
+      effectiveProviderId,
+      selectedModel,
+      setStoredReasoningLevel,
+      usesStoredCreateSelections,
+    ],
   );
   const setPermissionMode = useCallback(
     (value: PermissionMode) => {
@@ -708,9 +878,6 @@ export function useThreadCreationOptions(
       if (scope === "new-thread") {
         const parsed = parseEnvironmentValue(value);
         if (parsed?.type === "reuse") {
-          // Reuse intent is transient. Hold it in root-compose state so the
-          // picker reflects the user's choice without overwriting their
-          // persisted host-mode default.
           setRootComposeReuseValue(value);
           return;
         }
@@ -729,17 +896,17 @@ export function useThreadCreationOptions(
     },
     [scope, setRootComposeReuseValue, setStoredEnvironmentSelectionValue],
   );
-  // Dismissing the reuse banner reverts to whatever the user's persisted
-  // host-mode default is — no localStorage write needed, just clear the
-  // transient override.
   const clearReuseEnvironment = useCallback(() => {
+    if (scope !== "new-thread") return;
     setRootComposeReuseValue(null);
-  }, [setRootComposeReuseValue]);
+  }, [scope, setRootComposeReuseValue]);
 
   return {
     executionOptionsRouting,
     selectedProviderId: effectiveProviderId,
     setSelectedProviderId,
+    setProviderModelReasoning,
+    providers,
     providerOptions,
     hasMultipleProviders,
     selectedProviderDisplayName:
@@ -762,11 +929,15 @@ export function useThreadCreationOptions(
     isLoadingModels,
     modelLoadFailed,
     modelLoadError,
+    modelCatalogIsVerified,
+    modelCatalogIsSettled,
     reasoningOptions,
     permissionModeOptions,
     supportsPermissionModeSelection,
+    permissionModeIsVerified,
     supportsServiceTier,
     serviceTierSupportByProvider,
+    serviceTierFastLabel,
     executionInputSources,
   };
 }

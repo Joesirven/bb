@@ -1,20 +1,36 @@
 import { join } from "node:path";
-import { agentProviderIdSchema, isAgentProviderId } from "@bb/agent-providers";
-import { acpNativeReasoningSchema, acpReasoningCliSchema } from "@bb/domain";
+import {
+  acpNativeReasoningSchema,
+  acpReasoningCliSchema,
+  providerNativeSkillRootsSchema,
+} from "@bb/domain";
 import { z } from "zod";
 
-export const BB_APP_CONFIG_FILE_NAME = "config.json";
-export const BB_APP_ENV_FILE_NAME = "env.json";
+const BUNDLED_PROVIDER_IDS = [
+  "codex",
+  "claude-code",
+  "pi",
+  "acp-cursor",
+] as const;
+
+const RESERVED_ACP_PROVIDER_IDS: ReadonlySet<string> = new Set(
+  BUNDLED_PROVIDER_IDS,
+);
+
+const BB_APP_CONFIG_FILE_NAME = "config.json";
+const BB_APP_ENV_FILE_NAME = "env.json";
 
 export type BbAppManagedConfigKey =
   | "BB_APP_URL"
   | "BB_INFERENCE"
+  | "BB_INFERENCE_FALLBACK"
   | "BB_LOG_LEVEL"
   | "BB_TRANSCRIPTION";
 
 export const BB_APP_MANAGED_CONFIG_KEYS: BbAppManagedConfigKey[] = [
   "BB_APP_URL",
   "BB_INFERENCE",
+  "BB_INFERENCE_FALLBACK",
   "BB_LOG_LEVEL",
   "BB_TRANSCRIPTION",
 ];
@@ -23,39 +39,42 @@ export const PORTABLE_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const CUSTOM_ACP_AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
 const CUSTOM_ACP_AGENT_LOGO_PATTERN = /\.(?:svg|png|webp)$/iu;
 
-export interface BbAppManagedConfigWarningLogger {
+interface BbAppManagedConfigWarningLogger {
   warn(fields: Record<string, unknown>, message: string): void;
 }
 
-export interface ParseBbAppManagedConfigOptions {
+interface ParseBbAppManagedConfigOptions {
   logger?: BbAppManagedConfigWarningLogger;
 }
 
-export const bbAppManagedConfigValuesSchema = z
+const bbAppManagedConfigValuesSchema = z
   .object({
     BB_APP_URL: z.string().optional(),
     BB_INFERENCE: z.string().optional(),
+    BB_INFERENCE_FALLBACK: z.string().optional(),
     BB_LOG_LEVEL: z.string().optional(),
     BB_TRANSCRIPTION: z.string().optional(),
   })
   .strict();
 
-// A user-registered model offered in the model picker in addition to the
-// provider's built-in catalog (e.g. a non-public preview model id). Omitting
-// `displayName` means "derive the label from the model id".
+const ACP_PROVIDER_ID_PATTERN = /^acp-[a-z0-9][a-z0-9-]*$/u;
+
+const customModelProviderIdSchema = z.union([
+  z.enum(BUNDLED_PROVIDER_IDS),
+  z.string().regex(ACP_PROVIDER_ID_PATTERN),
+]);
+
 export const customProviderModelSchema = z
   .object({
-    providerId: agentProviderIdSchema,
+    providerId: customModelProviderIdSchema,
     model: z.string().min(1),
     displayName: z.string().min(1).optional(),
   })
   .strict();
 
-export const bbAppManagedEnvNameSchema = z
-  .string()
-  .regex(PORTABLE_ENV_NAME_PATTERN);
+const bbAppManagedEnvNameSchema = z.string().regex(PORTABLE_ENV_NAME_PATTERN);
 
-export const bbAppManagedEnvConfigSchema = z.record(
+const bbAppManagedEnvConfigSchema = z.record(
   bbAppManagedEnvNameSchema,
   z.string(),
 );
@@ -75,9 +94,7 @@ const customAcpAgentModelCliSchema = z
     modelCli.listArgs.length > 0 ? modelCli : undefined,
   );
 
-// One user-registered ACP agent. `id` is a slug; BB derives the runtime
-// provider id as `acp-<id>`.
-export const customAcpAgentSchema = z
+const customAcpAgentSchema = z
   .object({
     id: z.string().regex(CUSTOM_ACP_AGENT_ID_PATTERN),
     displayName: z.string().min(1),
@@ -96,11 +113,13 @@ export const customAcpAgentSchema = z
     modelCli: customAcpAgentModelCliSchema.optional(),
     reasoningCli: acpReasoningCliSchema.optional(),
     nativeReasoning: acpNativeReasoningSchema.optional(),
+    nativeSkillRoots: providerNativeSkillRootsSchema.optional(),
+    supportsManualCompaction: z.boolean().default(false),
   })
   .strict()
   .superRefine((agent, context) => {
     const providerId = formatCustomAcpAgentProviderId(agent.id);
-    if (isAgentProviderId(providerId)) {
+    if (RESERVED_ACP_PROVIDER_IDS.has(providerId)) {
       context.addIssue({
         code: "custom",
         message: `Custom ACP agent id "${agent.id}" resolves to built-in provider "${providerId}".`,
@@ -112,39 +131,13 @@ export const customAcpAgentSchema = z
     return modelCli === undefined ? agent : { ...agent, modelCli };
   });
 
-const customAcpAgentsSchema = z
-  .array(customAcpAgentSchema)
-  .superRefine((agents, context) => {
-    const seenProviderIds = new Set<string>();
-    for (const [index, agent] of agents.entries()) {
-      const providerId = formatCustomAcpAgentProviderId(agent.id);
-      if (seenProviderIds.has(providerId)) {
-        context.addIssue({
-          code: "custom",
-          message: `Duplicate custom ACP agent provider id "${providerId}".`,
-          path: [index, "id"],
-        });
-      }
-      seenProviderIds.add(providerId);
-    }
-  });
-
-export const bbAppManagedConfigSchema = z
-  .object({
-    config: bbAppManagedConfigValuesSchema.optional(),
-    customAcpAgents: customAcpAgentsSchema.optional(),
-    customModels: z.array(customProviderModelSchema).optional(),
-    machineCredential: z.string().min(1).optional(),
-    connectMachineId: z.string().min(1).optional(),
-    serverUrl: z.string().min(1).optional(),
-  })
-  .strict();
-
 const bbAppManagedConfigBoundarySchema = z
   .object({
     config: bbAppManagedConfigValuesSchema.optional(),
     customAcpAgents: z.array(z.unknown()).optional(),
-    customModels: z.array(customProviderModelSchema).optional(),
+    customModels: z.array(z.unknown()).optional(),
+    sharedSkillRoots: providerNativeSkillRootsSchema.optional(),
+    serverHeaders: z.record(z.string(), z.string()).optional(),
     machineCredential: z.string().min(1).optional(),
     connectMachineId: z.string().min(1).optional(),
     serverUrl: z.string().min(1).optional(),
@@ -162,7 +155,13 @@ export type BbAppManagedConfigValues = z.infer<
 >;
 export type CustomAcpAgent = z.infer<typeof customAcpAgentSchema>;
 export type CustomProviderModel = z.infer<typeof customProviderModelSchema>;
-export type BbAppManagedConfig = z.infer<typeof bbAppManagedConfigSchema>;
+export type BbAppManagedConfig = Omit<
+  z.infer<typeof bbAppManagedConfigBoundarySchema>,
+  "customAcpAgents" | "customModels"
+> & {
+  customAcpAgents?: CustomAcpAgent[];
+  customModels?: CustomProviderModel[];
+};
 export type BbAppManagedEnvConfig = z.infer<typeof bbAppManagedEnvConfigSchema>;
 export type BbAppManagedEnvFile = z.infer<typeof bbAppManagedEnvFileSchema>;
 
@@ -210,12 +209,37 @@ function parseCustomAcpAgents(
   return agents;
 }
 
+function parseCustomModels(
+  entries: readonly unknown[] | undefined,
+  options: ParseBbAppManagedConfigOptions,
+): CustomProviderModel[] | undefined {
+  if (entries === undefined) {
+    return undefined;
+  }
+
+  const customModels: CustomProviderModel[] = [];
+  for (const [index, entry] of entries.entries()) {
+    const result = customProviderModelSchema.safeParse(entry);
+    if (!result.success) {
+      options.logger?.warn(
+        { error: result.error.message, index },
+        "Ignoring invalid custom model config entry",
+      );
+      continue;
+    }
+    customModels.push(result.data);
+  }
+
+  return customModels;
+}
+
 export function parseBbAppManagedConfig(
   rawConfig: unknown,
   options: ParseBbAppManagedConfigOptions = {},
 ): BbAppManagedConfig {
   const parsed = bbAppManagedConfigBoundarySchema.parse(rawConfig);
   const customAcpAgents = parseCustomAcpAgents(parsed.customAcpAgents, options);
+  const customModels = parseCustomModels(parsed.customModels, options);
   const config: BbAppManagedConfig = {};
   if (parsed.config !== undefined) {
     config.config = parsed.config;
@@ -223,11 +247,17 @@ export function parseBbAppManagedConfig(
   if (customAcpAgents !== undefined) {
     config.customAcpAgents = customAcpAgents;
   }
-  if (parsed.customModels !== undefined) {
-    config.customModels = parsed.customModels;
+  if (customModels !== undefined) {
+    config.customModels = customModels;
+  }
+  if (parsed.sharedSkillRoots !== undefined) {
+    config.sharedSkillRoots = parsed.sharedSkillRoots;
   }
   if (parsed.serverUrl !== undefined) {
     config.serverUrl = parsed.serverUrl;
+  }
+  if (parsed.serverHeaders !== undefined) {
+    config.serverHeaders = parsed.serverHeaders;
   }
   if (parsed.machineCredential !== undefined) {
     config.machineCredential = parsed.machineCredential;

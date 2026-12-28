@@ -1,12 +1,32 @@
 import { useEffect, type RefObject } from "react";
 
 type AppShellElement = HTMLDivElement;
+type BrowserPlatform = Pick<
+  Navigator,
+  "maxTouchPoints" | "platform" | "userAgent"
+>;
 
-function getVisualViewportBottom(visualViewport: VisualViewport) {
-  return Math.round(visualViewport.offsetTop + visualViewport.height);
+export function shouldRestoreIOSViewportOnKeyboardDismissal({
+  maxTouchPoints,
+  platform,
+  userAgent,
+}: BrowserPlatform): boolean {
+  const isAppleWebKit = /\bAppleWebKit\//u.test(userAgent);
+  const isIOSDevice =
+    /\b(?:iPad|iPhone|iPod)\b/u.test(userAgent) ||
+    (platform === "MacIntel" && maxTouchPoints > 1);
+  return isAppleWebKit && isIOSDevice;
 }
 
-function isKeyboardFocusTarget(target: EventTarget | null): boolean {
+export const SHELL_SAFE_AREA_BOTTOM_PROPERTY = "--bb-safe-area-bottom";
+
+export const KEYBOARD_OPEN_MIN_SHRINK_PX = 80;
+
+function getVisualViewportPageTop(visualViewport: VisualViewport) {
+  return Math.round(window.scrollY + visualViewport.offsetTop);
+}
+
+export function isKeyboardFocusTarget(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLElement &&
     (target.isContentEditable ||
@@ -16,39 +36,96 @@ function isKeyboardFocusTarget(target: EventTarget | null): boolean {
   );
 }
 
-/**
- * iOS keeps the layout viewport at its original height when the software
- * keyboard opens, even though the visible viewport becomes shorter. Keep the
- * app shell's bottom aligned with the visible viewport so sticky composers do
- * not end up behind the keyboard. iOS can pan the visual viewport while the
- * keyboard opens, so both its height and its layout-relative offset matter.
- *
- * Safari also reveals a newly focused editor by panning the page, computed
- * against the shell's pre-shrink geometry. Once the shell fits the visible
- * viewport that pan is obsolete — it pins the composer to the top of the
- * screen mid-animation and leaves the header hidden after the keyboard
- * settles — so undo it whenever the page is not pinch-zoomed. Pinch-zoom
- * pans (scale > 1) are intentional and must survive.
- */
 export function useMobileVisualViewportHeight(
   shellRef: RefObject<AppShellElement | null>,
   enabled: boolean,
+  restoreImmediatelyOnKeyboardDismissal: boolean,
 ) {
   useEffect(() => {
     const shell = shellRef.current;
     const visualViewport = window.visualViewport;
     if (!shell || !enabled || !visualViewport) return;
+    const viewportStyleRoot = shell.ownerDocument.body;
 
     let animationFrame: number | null = null;
+    let appliedOverride: { top: number; height: number } | null = null;
+    let shellContainingBlockHeight = 0;
+    let shellContainingBlockHeightStale = true;
+    let viewportHeightBeforeKeyboard: number | null = null;
+    let appliedKeyboardInset = false;
+    const setKeyboardInset = (open: boolean) => {
+      if (open === appliedKeyboardInset) return;
+      appliedKeyboardInset = open;
+      if (open) {
+        viewportStyleRoot.style.setProperty(
+          SHELL_SAFE_AREA_BOTTOM_PROPERTY,
+          "0px",
+        );
+      } else {
+        viewportStyleRoot.style.removeProperty(SHELL_SAFE_AREA_BOTTOM_PROPERTY);
+      }
+    };
+    const updateKeyboardInset = () => {
+      if (
+        viewportHeightBeforeKeyboard === null ||
+        !isKeyboardFocusTarget(document.activeElement)
+      ) {
+        setKeyboardInset(false);
+        return;
+      }
+      setKeyboardInset(
+        viewportHeightBeforeKeyboard - visualViewport.height >=
+          KEYBOARD_OPEN_MIN_SHRINK_PX,
+      );
+    };
+    const clearViewportOverride = () => {
+      if (appliedOverride === null) return;
+      appliedOverride = null;
+      shell.style.removeProperty("top");
+      shell.style.removeProperty("height");
+      viewportStyleRoot.style.removeProperty("--bb-shell-height");
+    };
     const updateHeight = () => {
       animationFrame = null;
+      updateKeyboardInset();
+      if (visualViewport.scale !== 1) {
+        clearViewportOverride();
+        return;
+      }
+
+      const visualViewportHeight = Math.round(visualViewport.height);
+      if (shellContainingBlockHeightStale) {
+        shellContainingBlockHeight = document.body.clientHeight;
+        shellContainingBlockHeightStale = false;
+      }
+      const hasVisualViewportPan =
+        visualViewport.offsetTop > 1 || window.scrollY > 0;
       if (
-        visualViewport.scale === 1 &&
-        (visualViewport.offsetTop > 0 || window.scrollY > 0)
+        Math.abs(shellContainingBlockHeight - visualViewportHeight) <= 1 &&
+        !hasVisualViewportPan
       ) {
+        clearViewportOverride();
+        return;
+      }
+
+      if (hasVisualViewportPan) {
         window.scrollTo(0, 0);
       }
-      shell.style.height = `${getVisualViewportBottom(visualViewport)}px`;
+      const shellTop = getVisualViewportPageTop(visualViewport);
+      if (
+        appliedOverride !== null &&
+        appliedOverride.top === shellTop &&
+        appliedOverride.height === visualViewportHeight
+      ) {
+        return;
+      }
+      appliedOverride = { top: shellTop, height: visualViewportHeight };
+      shell.style.top = `${shellTop}px`;
+      shell.style.height = `${visualViewportHeight}px`;
+      viewportStyleRoot.style.setProperty(
+        "--bb-shell-height",
+        `${visualViewportHeight}px`,
+      );
     };
     const scheduleUpdate = () => {
       if (animationFrame !== null) {
@@ -56,44 +133,61 @@ export function useMobileVisualViewportHeight(
       }
       animationFrame = window.requestAnimationFrame(updateHeight);
     };
+    const scheduleContainingBlockUpdate = () => {
+      shellContainingBlockHeightStale = true;
+      scheduleUpdate();
+    };
+    const handleVisualViewportScroll = () => {
+      if (
+        appliedOverride === null &&
+        !isKeyboardFocusTarget(document.activeElement)
+      ) {
+        return;
+      }
+      scheduleUpdate();
+    };
 
-    // iOS delivers the keyboard-hide resize event only after the hide
-    // animation settles, ~half a second after blur, which strands the
-    // shrunken shell (and the composer) mid-screen. Focus leaving every
-    // keyboard-driving element means the keyboard is about to close, so
-    // restore the stylesheet height immediately and let the eventual resize
-    // event reconcile.
     const handleFocusOut = (event: FocusEvent) => {
       if (!isKeyboardFocusTarget(event.target)) return;
       if (isKeyboardFocusTarget(event.relatedTarget)) return;
+      viewportHeightBeforeKeyboard = null;
+      setKeyboardInset(false);
+      if (!restoreImmediatelyOnKeyboardDismissal) return;
       if (animationFrame !== null) {
         window.cancelAnimationFrame(animationFrame);
         animationFrame = null;
       }
-      shell.style.removeProperty("height");
+      clearViewportOverride();
     };
     const handleFocusIn = (event: FocusEvent) => {
       if (!isKeyboardFocusTarget(event.target)) return;
-      scheduleUpdate();
+      viewportHeightBeforeKeyboard ??= visualViewport.height;
+      scheduleContainingBlockUpdate();
     };
 
     updateHeight();
     visualViewport.addEventListener("resize", scheduleUpdate);
-    visualViewport.addEventListener("scroll", scheduleUpdate);
-    window.addEventListener("resize", scheduleUpdate);
+    visualViewport.addEventListener("scroll", handleVisualViewportScroll);
+    window.addEventListener("resize", scheduleContainingBlockUpdate);
+    window.addEventListener("orientationchange", scheduleContainingBlockUpdate);
     document.addEventListener("focusout", handleFocusOut);
     document.addEventListener("focusin", handleFocusIn);
 
     return () => {
       visualViewport.removeEventListener("resize", scheduleUpdate);
-      visualViewport.removeEventListener("scroll", scheduleUpdate);
-      window.removeEventListener("resize", scheduleUpdate);
+      visualViewport.removeEventListener("scroll", handleVisualViewportScroll);
+      window.removeEventListener("resize", scheduleContainingBlockUpdate);
+      window.removeEventListener(
+        "orientationchange",
+        scheduleContainingBlockUpdate,
+      );
       document.removeEventListener("focusout", handleFocusOut);
       document.removeEventListener("focusin", handleFocusIn);
       if (animationFrame !== null) {
         window.cancelAnimationFrame(animationFrame);
       }
-      shell.style.removeProperty("height");
+      setKeyboardInset(false);
+      clearViewportOverride();
     };
-  }, [enabled, shellRef]);
+  }, [enabled, restoreImmediatelyOnKeyboardDismissal, shellRef]);
 }

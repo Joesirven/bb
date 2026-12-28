@@ -1,23 +1,26 @@
+import { notifyComposerSubmitted } from "@/lib/composer-submissions";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ThreadQueuedMessage } from "@bb/domain";
 import type {
   CreateQueuedMessageRequest,
-  CreateThreadRequest,
   SendQueuedMessageMode,
   SendQueuedMessageResponse,
   ThreadQueuedMessageListResponse,
   UpdateQueuedMessageRequest,
 } from "@bb/server-contract";
+import type { AppCreateThreadRequest } from "@bb/client-core";
 import { BbHttpError, sdk } from "@/lib/sdk";
 import { wsManager } from "@/lib/ws";
 import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
-import type { SendThreadMessageMutationRequest } from "./mutation-request-types";
+import type {
+  EditMessageMutationRequest,
+  SendThreadMessageMutationRequest,
+} from "./mutation-request-types";
 import {
   applyCreateThreadResult,
   applyQueuedMessageCreateResult,
   applyQueuedMessageDeleteResult,
-  applyQueuedMessageGroupBoundaryResult,
-  applyQueuedMessageReorderResult,
+  applyQueuedMessagesResult,
   applyQueuedMessageSendResult,
   applyQueuedMessageUpdateResult,
   applySendThreadMessageSuccess,
@@ -32,6 +35,7 @@ import {
   beginSendThreadMessageTransaction,
   beginStopThreadTransaction,
   beginUpdateQueuedMessageTransaction,
+  prefetchThreadQueuedMessages,
   rollbackCreateQueuedMessageTransaction,
   rollbackRemoveQueuedMessageTransaction,
   rollbackReorderQueuedMessageTransaction,
@@ -46,7 +50,10 @@ import {
   type StopThreadTransaction,
   type UpdateQueuedMessageTransaction,
 } from "../cache-owners/thread-runtime-cache-owner";
-import { invalidateThreadBannerQueries } from "../cache-owners/mutation-cache-effects";
+import {
+  invalidateThreadBannerQueries,
+  invalidateThreadHistoryRewriteQueries,
+} from "../cache-owners/mutation-cache-effects";
 
 interface CreateThreadQueuedMessageMutationRequest extends CreateQueuedMessageRequest {
   id: string;
@@ -56,17 +63,6 @@ interface UpdateThreadQueuedMessageMutationRequest extends UpdateQueuedMessageRe
   id: string;
   queuedMessageId: string;
 }
-
-type AppCreateThreadRequest = Omit<
-  CreateThreadRequest,
-  "origin" | "startedOnBehalfOf" | "originKind" | "childOrigin"
-> &
-  Partial<
-    Pick<
-      CreateThreadRequest,
-      "startedOnBehalfOf" | "originKind" | "childOrigin"
-    >
-  >;
 
 interface SendThreadQueuedMessageMutationRequest {
   id: string;
@@ -136,13 +132,27 @@ export function useCreateThread() {
     mutationFn: (request: AppCreateThreadRequest) =>
       sdk.threads.spawn({
         ...request,
-        childOrigin: request.childOrigin ?? null,
         origin: "app",
-        originKind: request.originKind ?? request.childOrigin ?? null,
+        originKind: request.originKind ?? null,
         startedOnBehalfOf: request.startedOnBehalfOf ?? null,
       }),
     onMutate: async () => beginCreateThreadTransaction({ queryClient }),
     onSuccess: (thread, variables) => {
+      notifyComposerSubmitted({
+        kind: "new-thread",
+        projectId: variables.projectId,
+      });
+      if (thread.queuedMessageCount > 0) {
+        void prefetchThreadQueuedMessages({
+          queryClient,
+          threadId: thread.id,
+          load: (signal) =>
+            sdk.threads.queuedMessages.list({
+              threadId: thread.id,
+              signal,
+            }),
+        });
+      }
       applyCreateThreadResult({
         queryClient,
         request: variables,
@@ -169,20 +179,22 @@ export function useSendThreadMessage() {
       reasoningLevel,
       permissionMode,
       mode,
+      sendAt,
       senderThreadId,
+      pluginSubmission,
       executionInputSources,
     }: SendThreadMessageMutationRequest) => {
-      await sdk.threads.send({
+      return await sdk.threads.send({
         threadId: id,
         input,
         model,
         serviceTier,
         reasoningLevel,
         permissionMode,
+        ...(sendAt === undefined ? {} : { sendAt }),
+        ...(pluginSubmission === undefined ? {} : { pluginSubmission }),
         executionInputSources,
         mode,
-        // Non-null only for cross-thread sends (e.g. a side chat handing a
-        // result back); the target renders it as "Message from {sender}".
         ...(senderThreadId !== undefined ? { senderThreadId } : {}),
       });
     },
@@ -198,12 +210,36 @@ export function useSendThreadMessage() {
         transaction: context,
       });
     },
-    onSuccess: (_data, variables, context) => {
+    onSuccess: (data, variables, context) => {
+      notifyComposerSubmitted({ kind: "thread", threadId: variables.id });
       applySendThreadMessageSuccess({
         queryClient,
         realtimeConnected: wsManager.getConnectionState() === "connected",
         request: variables,
+        result: data,
         transaction: context,
+      });
+    },
+  });
+}
+
+export function useEditThreadMessage() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    meta: {
+      errorMessage: "Failed to edit the message.",
+      lifecycleOperation: "edit_message",
+      showErrorToast: false,
+    },
+    mutationFn: ({ id, ...request }: EditMessageMutationRequest) =>
+      sdk.threads.editMessage({ threadId: id, ...request }),
+    onSuccess: (_result, variables) => {
+      if (wsManager.getConnectionState() === "connected") {
+        return;
+      }
+      invalidateThreadHistoryRewriteQueries({
+        queryClient,
+        threadId: variables.id,
       });
     },
   });
@@ -251,6 +287,7 @@ export function useCreateThreadQueuedMessage() {
       });
     },
     onSuccess: (queuedMessage, variables, context) => {
+      notifyComposerSubmitted({ kind: "thread", threadId: variables.id });
       applyQueuedMessageCreateResult({
         queryClient,
         queuedMessage,
@@ -331,10 +368,12 @@ export function useSendThreadQueuedMessage() {
         transaction: context,
       });
     },
-    onSuccess: (_data, variables) => {
+    onSuccess: (data, variables, transaction) => {
       applyQueuedMessageSendResult({
         queryClient,
-        threadId: variables.id,
+        request: variables,
+        result: data,
+        transaction,
       });
     },
   });
@@ -376,7 +415,7 @@ export function useReorderThreadQueuedMessage() {
       });
     },
     onSuccess: (queuedMessages, variables) => {
-      applyQueuedMessageReorderResult({
+      applyQueuedMessagesResult({
         queryClient,
         queuedMessages,
         request: variables,
@@ -422,7 +461,7 @@ export function useSetThreadQueuedMessageGroupBoundary() {
       });
     },
     onSuccess: (queuedMessages, variables) => {
-      applyQueuedMessageGroupBoundaryResult({
+      applyQueuedMessagesResult({
         queryClient,
         queuedMessages,
         request: variables,

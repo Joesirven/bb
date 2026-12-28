@@ -1,31 +1,80 @@
 import { describe, expect, it } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
-import { createConnection } from "../../src/connection.js";
-import { migrate } from "../../src/migrate.js";
 import { noopNotifier } from "../../src/notifier.js";
+import { projects } from "../../src/schema.js";
 import {
   createProject,
   ensurePersonalProject,
+  findOrCreateProjectByLocalPathSource,
   getProject,
-  listProjects,
   listPublicProjects,
   markProjectDeleted,
   reorderProject,
   setProjectGitRemoteUrlIfMissing,
 } from "../../src/data/projects.js";
 import { upsertHost } from "../../src/data/hosts.js";
+import { createMigratedConnection } from "../helpers/migrated-connection.js";
 
 function setup() {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "projects-host",
-    type: "persistent",
   });
   return { db, host };
 }
 
 describe("projects", () => {
+  it("returns the existing project when the same host path is added again", () => {
+    const { db, host } = setup();
+    const first = findOrCreateProjectByLocalPathSource(db, noopNotifier, {
+      name: "first-name",
+      source: {
+        type: "local_path",
+        hostId: host.id,
+        path: "/tmp/same-project",
+      },
+    });
+
+    const repeated = findOrCreateProjectByLocalPathSource(db, noopNotifier, {
+      name: "second-name",
+      source: {
+        type: "local_path",
+        hostId: host.id,
+        path: "/tmp/same-project",
+      },
+    });
+
+    expect(repeated).toEqual(first);
+    expect(listPublicProjects(db)).toEqual([first.project]);
+  });
+
+  it("allows the same path on different hosts", () => {
+    const { db, host } = setup();
+    const otherHost = upsertHost(db, noopNotifier, {
+      name: "other-projects-host",
+    });
+
+    const first = findOrCreateProjectByLocalPathSource(db, noopNotifier, {
+      name: "first-host-project",
+      source: {
+        type: "local_path",
+        hostId: host.id,
+        path: "/tmp/shared-path",
+      },
+    });
+    const second = findOrCreateProjectByLocalPathSource(db, noopNotifier, {
+      name: "second-host-project",
+      source: {
+        type: "local_path",
+        hostId: otherHost.id,
+        path: "/tmp/shared-path",
+      },
+    });
+
+    expect(second.project.id).not.toBe(first.project.id);
+    expect(listPublicProjects(db)).toHaveLength(2);
+  });
+
   it("sets a git remote anchor only while it is missing", () => {
     const { db, host } = setup();
     const { project } = createProject(db, noopNotifier, {
@@ -68,7 +117,11 @@ describe("projects", () => {
     expect(first.id).toBe(PERSONAL_PROJECT_ID);
     expect(second.id).toBe(PERSONAL_PROJECT_ID);
     expect(
-      listProjects(db).filter((project) => project.kind === "personal"),
+      db
+        .select()
+        .from(projects)
+        .all()
+        .filter((project) => project.kind === "personal"),
     ).toEqual([expect.objectContaining({ id: PERSONAL_PROJECT_ID })]);
   });
 
@@ -95,7 +148,11 @@ describe("projects", () => {
       projectId: deletingProject.id,
     });
 
-    const allProjectIds = listProjects(db).map((project) => project.id);
+    const allProjectIds = db
+      .select()
+      .from(projects)
+      .all()
+      .map((project) => project.id);
     expect(allProjectIds).toHaveLength(3);
     expect(allProjectIds).toEqual(
       expect.arrayContaining([

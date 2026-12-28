@@ -46,6 +46,7 @@ function conversationRow({
       systemMessageKind: "unlabeled",
       systemMessageSubject: null,
       turnRequest: {
+        isGrouped: false,
         kind: "message",
         status: "accepted",
       },
@@ -100,6 +101,7 @@ export function Default() {
         contentClassName="gap-2 pt-4"
         scrollOverlay={
           <ThreadTableOfContents
+            contextBoundarySeq={null}
             threadId="thr_toc_story"
             timelineRows={timelineRows}
             hasOlderTimelineRows={false}
@@ -109,6 +111,7 @@ export function Default() {
       >
         <ThreadTimelineSurface
           activeThinking={null}
+          contextBoundarySeq={null}
           isThreadTimelinePending={false}
           timelineError={false}
           showOngoingIndicator={false}

@@ -1,10 +1,9 @@
 # Plugin API: replace the sidebar thread list
 
-Status: **implemented**. The members below ship in `@bb/plugin-sdk/app`.
+Status: **implemented**. The members below ship in `@get-bb/plugin-sdk/app`.
 
 This document specifies one exclusive slot and the data surface it needs.
-A plugin uses them to replace bb's thread list with its own. The reference
-consumer is the `t3sidebar` plugin in [`plugins/t3sidebar`](../plugins/t3sidebar).
+A plugin uses them to replace bb's thread list with its own.
 
 Every member below ships with the `experimental_` prefix and an entry in
 [api_to_audit.md](api_to_audit.md), per [AGENTS.md](../AGENTS.md).
@@ -18,7 +17,7 @@ Every member below ships with the `experimental_` prefix and an entry in
 | Region                                     | Owner today                | After this change |
 | ------------------------------------------ | -------------------------- | ----------------- |
 | Top reserve / window drag row              | host                       | host, always      |
-| Primary actions (New thread, search)       | `ProjectListActionButtons` | host, always      |
+| Primary actions (New thread, search)       | `BuiltInSidebarNavigation` | host, always      |
 | Plugin nav rows (Tools, Docs, Tasks)       | `PluginNavSidebarItems`    | host, always      |
 | **Scrolling thread list**                  | `ProjectList`              | **the plugin**    |
 | Footer (Settings, plugin actions, updates) | host                       | host, always      |
@@ -27,15 +26,16 @@ The plugin replaces the scroll area only. The host keeps the chrome, so
 every sidebar looks like bb, resizes like bb, and collapses like bb.
 
 Two reasons the host keeps the rest. The nav rows and footer are other
-plugins' surfaces — Docs, Tasks, and every `sidebarFooterAction` live there —
+plugins' surfaces — Docs, Tasks, and every sidebar footer item live there —
 and one plugin must not be able to remove another's. The drag row and resize
 handle carry desktop window behavior that is not a plugin concern.
 
 An earlier revision let a list claim the New-thread and search row too. That
 is gone: the row is shared chrome, and passing it down as a prop would mean a
 plugin could silently drop it. A list that wants its own controls puts them at
-the top of its own scroll area, and filters by the `searchQuery` prop rather
-than shipping a second search field.
+the top of its own scroll area. Thread search stays host-owned in the quick
+palette; the required `searchQuery` prop remains only for compatibility and is
+always `""`.
 
 ---
 
@@ -66,15 +66,21 @@ interface PluginThreadListProps {
   /** True on phone-width viewports and coarse pointers. */
   isCompactViewport: boolean;
   /**
-   * Call after the user opens a thread. It closes the mobile sidebar. It is
-   * a no-op on desktop, so always call it.
+   * Call after the user opens a thread. It closes the mobile sidebar drawer.
    */
   onNavigate: () => void;
   /**
-   * The host search field's text, or "" when the field is closed. The host
-   * owns that field, so filter by this rather than shipping a second one.
+   * Compatibility value for the former sidebar search field. BB now searches
+   * threads in the quick palette, so the host always supplies "".
+   *
+   * @deprecated The quick palette owns thread search. Ignore this value.
    */
   searchQuery: string;
+  /**
+   * BB's thread list bound to this sidebar instance. Render it to delegate
+   * conditionally without re-entering plugin replacement resolution.
+   */
+  Original: ComponentType;
 }
 ```
 
@@ -83,16 +89,16 @@ interface PluginThreadListProps {
 Every other `app.slots.*` member is additive. This one is not: two thread
 lists cannot share one scroll area. The rules:
 
-1. The built-in list is the default. A plugin never takes the sidebar by
-   being installed.
-2. The user picks the list in **Settings → Appearance → Sidebar**. The picker
-   lists the built-in list plus every registered `threadList` slot.
+1. Automatic is the default. It activates the first registered provider in
+   deterministic slot order; disabling or removing it reveals the next.
+2. The user can choose Automatic, pin the built-in list, or pin a provider in
+   **Settings → Appearance → Sidebar**.
 3. The choice is client-local, in `localStorage` under
    `bb.sidebar.threadListProvider`, next to the other sidebar layout
    preferences. A device with a plugin disabled falls back cleanly.
-4. If the chosen provider disappears — the plugin is uninstalled, disabled,
-   or fails to interpret — the host renders the built-in list and keeps the
-   preference. If the plugin comes back, so does its list.
+4. If an explicitly chosen provider disappears — the plugin is uninstalled,
+   disabled, or fails to interpret — the host renders the built-in list and
+   keeps the preference. If the plugin comes back, so does its list.
 5. If the component throws, the host does **not** show the usual "plugin
    crashed" chip. A chip in place of the whole sidebar leaves the user
    stranded. The host renders the built-in list instead, plus one toast that
@@ -166,7 +172,6 @@ interface PluginSidebarThread {
     id: string;
     name: string | null;
     branchName: string | null;
-    workspaceDisplayKind: PluginSidebarWorkspaceKind;
   } | null;
 
   /** Epoch milliseconds. */
@@ -329,9 +334,8 @@ engages once the pointer leaves the sidebar.
 
 ## 7. A second slot: the thread header
 
-A replaced sidebar often hides something the old sidebar showed. The
-t3sidebar plugin hides child threads, because a flat inbox has no place to
-nest them. Those children still need a home, and the thread header is it.
+A replaced sidebar often hides something the old sidebar showed. A flat
+inbox-style list hides child threads, because it has no place to nest them. Those children still need a home, and the thread header is it.
 
 bb already has a backend version of this. `bb.ui.registerThreadAction` puts a
 host-rendered button in the thread header and runs `run` on the server. That
@@ -399,7 +403,7 @@ import {
   useBbNavigate,
   experimental_useSidebarThreads as useSidebarThreads,
   type PluginThreadHeaderActionProps,
-} from "@bb/plugin-sdk/app";
+} from "@get-bb/plugin-sdk/app";
 import {
   Popover,
   PopoverContent,
@@ -510,8 +514,10 @@ import {
   experimental_useSidebarThreads as useSidebarThreads,
   type PluginSidebarThread,
   type PluginThreadListProps,
-} from "@bb/plugin-sdk/app";
-import { Loader2Icon, MessageCircleQuestionIcon } from "lucide-react";
+} from "@get-bb/plugin-sdk/app";
+import { HugeiconsIcon } from "@hugeicons/react";
+import HelpCircleIcon from "@hugeicons/core-free-icons/HelpCircleIcon";
+import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon";
 
 function Row({
   thread,
@@ -552,9 +558,12 @@ function Row({
         </span>
         {/* Your icons, your rules — `indicator` is just a string. */}
         {thread.indicator === "runtime" ? (
-          <Loader2Icon className="size-3.5 animate-spin" />
+          <HugeiconsIcon
+            icon={Loading03Icon}
+            className="size-3.5 animate-spin"
+          />
         ) : thread.indicator === "waiting-for-input" ? (
-          <MessageCircleQuestionIcon className="size-3.5" />
+          <HugeiconsIcon icon={HelpCircleIcon} className="size-3.5" />
         ) : null}
       </a>
     </li>
@@ -624,11 +633,12 @@ thread shortcuts, and right-click still opens bb's full menu.
 
 Add these when the API lands.
 
-### `app.slots.experimental_threadList` (`@bb/plugin-sdk/app`)
+### `app.slots.experimental_threadList` (`@get-bb/plugin-sdk/app`)
 
 **What it does.** Replaces the sidebar's scrolling thread list with a plugin
-component. Exclusive: the user picks one provider in Settings, stored client-
-local. A crash or a missing plugin falls back to the built-in list.
+component. Exclusive: Automatic activates the first available provider, while
+the user can pin BB or one provider in client-local Settings. A crash or a
+missing explicitly selected plugin falls back to the built-in list.
 
 **Audit before stabilizing.**
 
@@ -640,8 +650,9 @@ local. A crash or a missing plugin falls back to the built-in list.
    Confirm no real sidebar needs more, and that handing the shared regions
    down as props — letting a plugin place them, at the risk of dropping them —
    stays the wrong trade.
-4. **Search ownership.** Confirm passing `searchQuery` down is right, versus
-   a callback that lets the plugin own the field.
+4. **Search compatibility.** Confirm released plugins no longer need the
+   required deprecated `searchQuery` field before removing it in a deliberate
+   breaking change. Until then, the host supplies `""`.
 5. **Accessibility.** Confirm the host can still guarantee list semantics,
    focus order, and the mobile close behavior when a plugin owns the markup.
 

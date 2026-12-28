@@ -1,15 +1,16 @@
-import { atom, useAtom } from "jotai";
-import { RESET, atomWithStorage } from "jotai/utils";
+import { registerThreadMentionDropTarget } from "@/lib/thread-mention-drop";
 import type {
   PromptMentionCommandTrigger,
+  PromptMentionResource,
   PromptTextMention,
 } from "@bb/domain";
-import type { ComposerView } from "@bb/plugin-sdk";
+import type { ComposerView } from "@get-bb/plugin-sdk";
 import type { Node as ProseMirrorNode, Slice } from "@tiptap/pm/model";
 import { TextSelection } from "@tiptap/pm/state";
-import { EditorContent, useEditor, type Editor } from "@tiptap/react";
+import { useEditor, type Editor } from "@tiptap/react";
 import {
   useCallback,
+  useContext,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -24,66 +25,77 @@ import {
   type Ref,
 } from "react";
 import {
-  orderCommandSuggestionsBySection,
+  commandPillDismissedRangeEnd,
+  findActiveTrigger,
+  orderCommandSuggestions,
   type ActiveTrigger,
   type CommandMenuState,
-  type ComposerCommandSuggestion,
   type MentionMenuState,
+  type OrderedMentionSuggestions,
   type ProviderCommandSuggestion,
   type PromptMentionSuggestion,
   type TypeaheadMenuState,
   type TypeaheadTrigger,
-} from "@/components/promptbox/mentions/types";
+} from "@bb/client-core";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
-import { useAppCommandShortcut } from "@/components/commands/AppCommandProvider";
-import { commandPillDismissedRangeEnd } from "@/components/promptbox/mentions/command-trigger";
-import { findActiveTrigger } from "@/components/promptbox/mentions/find-active-trigger";
+import {
+  useAppCommandKeyDispatch,
+  useAppCommandShortcut,
+} from "@/components/commands/AppCommandProvider";
 import { canLoadMoreCommandResults } from "@/components/promptbox/mentions/mention-menu-scroll";
+import {
+  voiceUnsupportedMessage,
+  type VoiceUnsupportedReason,
+} from "@/hooks/voice-input-support";
 import { Button } from "@bb/shared-ui/button";
-import { Icon } from "@bb/shared-ui/icon";
+import { Icon, type IconName } from "@bb/shared-ui/icon";
 import {
-  PluginComposerActions,
-  usePluginComposerPlusMenuContributions,
-} from "@/components/plugin/PluginComposerActions";
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@bb/shared-ui/tooltip";
+import { ComposerActionsSlot } from "@/components/plugin/PluginComposerActions";
+import { useResolvedComposerEditor } from "@/components/plugin/composer-slot-hooks";
 import {
+  composerScopeIdentity,
   PluginComposerViewProvider,
   useOptionalPluginComposerView,
   usePluginComposerHost,
   usePluginComposerViewModel,
 } from "@/components/plugin/plugin-composer-host";
-import { composerCustomizationsForScope } from "@/components/plugin/composer-customizations";
 import { useComposerInputLock } from "@/lib/plugin-sdk-hooks";
-import { usePluginSlots } from "@/lib/plugin-slots";
 import {
   COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS,
   COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS,
-  COARSE_POINTER_TEXT_BASE_CLASS,
 } from "@bb/shared-ui/coarse-pointer-sizing";
+import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@bb/shared-ui/chrome-style-tokens";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
+import {
+  getMediaQuerySnapshot,
+  REDUCED_MOTION_QUERY,
+} from "@bb/shared-ui/hooks/use-media-query";
 import { blurActiveKeyboardInputWithin } from "@bb/shared-ui/overlay-trigger";
-import { createJsonLocalStorage } from "@/lib/browser-storage";
 import {
   DEFAULT_PLUGIN_MENTION_TRIGGER,
   type PluginMentionTrigger,
-} from "@/lib/plugin-mention-triggers";
+} from "@bb/client-core";
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
 import {
   arePromptDraftStatesEqual,
   isPromptDraftEmpty,
   type PromptDraftAttachment,
   type PromptDraftState,
-} from "@/lib/prompt-draft";
+} from "@bb/client-core";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS } from "./banner/PromptStackCard";
 import { AttachmentPreview } from "./AttachmentPreview";
 import { VoiceRecordingBar } from "./VoiceRecordingBar";
 import {
-  PromptBoxActionsMenu,
+  ComposerPlusMenuSlot,
   type PromptBoxAction,
 } from "./PromptBoxActionsMenu";
-import {
-  PromptMentionLinkContext,
-  type PromptMentionLinkResolver,
-} from "./editor/prompt-mention-link";
+import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
 import {
   refreshPromptDecorations,
   type PromptDecorationSource,
@@ -110,13 +122,27 @@ import {
 import { exitHeading } from "./editor/prompt-editor-heading";
 import { applyPromptListNewline } from "./editor/prompt-editor-list";
 import { applyPromptParagraphNewline } from "./editor/prompt-editor-paragraph";
-import { MentionMenu, type TypeaheadSuggestion } from "./mentions/MentionMenu";
+import {
+  MentionMenu,
+  typeaheadSuggestionKey,
+  type TypeaheadSuggestion,
+} from "./mentions/MentionMenu";
 import { parsePromptMentionClipboardElement } from "./mentions/prompt-mention-clipboard";
+import {
+  blurPromptEditor,
+  ComposerEditorSlot,
+  type ComposerEditorLayout,
+} from "./ComposerEditorSlot";
+import { QueuedEditorTypeaheadLayoutContext } from "./queued-editor-typeahead-layout";
+import {
+  isModifierSubmitKeyEvent,
+  modifierSubmitShortcutAria,
+} from "./modifier-submit-shortcut";
 
 const PROMPTBOX_MIN_HEIGHT = 68;
 const PROMPTBOX_SELECTION_REVEAL_MARGIN = 12;
 const COMPACT_PROMPT_ACTION_BUTTON_CLASS =
-  "size-8 p-0 transition-all [&_svg]:size-4";
+  "size-8 p-0 transition-all [&_[data-icon-root]]:size-4";
 const RICH_PASTE_BLOCK_TAGS = new Set([
   "ADDRESS",
   "ARTICLE",
@@ -150,6 +176,7 @@ const RICH_PASTE_BLOCK_TAGS = new Set([
   "THEAD",
   "TR",
 ]);
+const RICH_PASTE_LIST_MARKER = "- ";
 const RICH_PASTE_IGNORED_TAGS = new Set([
   "HEAD",
   "LINK",
@@ -174,99 +201,202 @@ function hasWhitespaceAfterPosition(
   return nextNode.type.name === "hardBreak";
 }
 
-type ZenModeLayout = "thread" | "root-compose";
-
-const ZEN_MODE_STORAGE_KEY: Record<ZenModeLayout, string> = {
-  thread: "bb.promptbox.zen-mode.thread",
-  "root-compose": "bb.promptbox.zen-mode.root-compose",
-};
-
-const ZEN_MODE_HEIGHT_CLASS: Record<ZenModeLayout, string> = {
-  thread: "h-[50dvh]",
-  "root-compose": "h-[70dvh]",
-};
-
-const PROMPTBOX_MAX_HEIGHT_BY_LAYOUT: Record<ZenModeLayout, string> = {
-  thread: "50dvh",
-  "root-compose": "70dvh",
-};
+function mentionPillTrailingText(
+  doc: ProseMirrorNode,
+  position: number,
+): string {
+  return hasWhitespaceAfterPosition(doc, position) ? "" : " ";
+}
 
 const COLLAPSING_GRID_CLASS =
   "grid transition-[grid-template-rows] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none";
+const VOICE_ACTION_TRANSITION_MS = 180;
+type VoiceActionTransition = "entering" | "active" | "exiting";
+
+export const DEFAULT_COMPOSER_SCOPE = {
+  kind: "new-thread",
+  projectId: null,
+} as const;
+
+function shouldFinishVoiceCompletionTransitionImmediately(): boolean {
+  return (
+    getMediaQuerySnapshot(REDUCED_MOTION_QUERY) ||
+    (typeof document !== "undefined" && document.visibilityState === "hidden")
+  );
+}
 
 export interface PromptBoxSubmissionConfig {
   isSubmitting?: boolean;
   disabled?: boolean;
+  disabledReason?: string;
+  label?: string;
+  icon?: IconName;
   title?: string;
   isRunning?: boolean;
   onStop?: () => void;
   onModifierSubmit?: () => void;
 }
 
-/**
- * The `@`-mention half of {@link TypeaheadConfig}. Unchanged from the prior
- * `MentionsConfig` surface other than living under `typeahead.mention`.
- */
+interface PromptSubmitButtonProps {
+  canSubmit: boolean;
+  className: string;
+  disabledReason: string | undefined;
+  icon: IconName | undefined;
+  isBusy: boolean;
+  isCompact: boolean;
+  label: string | undefined;
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+  onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => void;
+  onTouchSubmit: () => void;
+  title: string;
+}
+
+function PromptSubmitButton({
+  canSubmit,
+  className,
+  disabledReason,
+  icon,
+  isBusy,
+  isCompact,
+  label,
+  onClick,
+  onPointerDown,
+  onTouchSubmit,
+  title,
+}: PromptSubmitButtonProps) {
+  const touchRef = useRef<{ pointerId: number; x: number; y: number } | null>(
+    null,
+  );
+  const suppressTouchClickRef = useRef(false);
+  const button = (
+    <Button
+      data-promptbox-submit-action=""
+      type="submit"
+      size={isCompact ? "icon" : "sm"}
+      variant="default"
+      aria-label={title}
+      aria-busy={isBusy}
+      disabled={!canSubmit}
+      onPointerDown={(event) => {
+        suppressTouchClickRef.current = false;
+        touchRef.current =
+          event.pointerType === "touch" && event.isPrimary && event.button === 0
+            ? { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+            : null;
+        onPointerDown(event);
+      }}
+      onPointerMove={(event) => {
+        const touch = touchRef.current;
+        if (
+          touch &&
+          touch.pointerId === event.pointerId &&
+          Math.hypot(event.clientX - touch.x, event.clientY - touch.y) > 10
+        ) {
+          touchRef.current = null;
+          suppressTouchClickRef.current = true;
+        }
+      }}
+      onPointerCancel={() => {
+        if (touchRef.current) suppressTouchClickRef.current = true;
+        touchRef.current = null;
+      }}
+      onPointerUp={(event) => {
+        const touch = touchRef.current;
+        touchRef.current = null;
+        if (!touch || touch.pointerId !== event.pointerId) return;
+        suppressTouchClickRef.current = true;
+        if (!canSubmit) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (
+          Math.hypot(event.clientX - touch.x, event.clientY - touch.y) > 10 ||
+          event.clientX < bounds.left ||
+          event.clientX >= bounds.right ||
+          event.clientY < bounds.top ||
+          event.clientY >= bounds.bottom
+        ) {
+          return;
+        }
+        onTouchSubmit();
+      }}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={(event) => {
+        if (suppressTouchClickRef.current && event.detail > 0) {
+          event.preventDefault();
+          return;
+        }
+        onClick(event);
+      }}
+      className={cn(
+        className,
+        label !== undefined && !isCompact && "size-auto h-8 gap-1.5 px-2.5",
+      )}
+    >
+      {isBusy ? (
+        <Icon name="Spinner" className="size-4 animate-spin" />
+      ) : (
+        <>
+          <Icon name={icon ?? "CornerDownLeft"} className="size-4" />
+          {label !== undefined && !isCompact ? (
+            <span data-promptbox-submit-label="">{label}</span>
+          ) : null}
+        </>
+      )}
+    </Button>
+  );
+
+  if (!disabledReason) return button;
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            data-promptbox-submit-disabled-reason=""
+            className="inline-flex shrink-0"
+          >
+            {button}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent side="top">{disabledReason}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
 export interface TypeaheadMentionConfig {
-  /** Mention trigger characters to watch. Defaults to `@`. */
   triggers?: readonly PluginMentionTrigger[];
-  suggestions: readonly PromptMentionSuggestion[];
+  results: OrderedMentionSuggestions;
   isLoading: boolean;
   isError: boolean;
-  /** Called whenever the active mention query changes; null when no mention is active. */
   onQueryChange: (
     query: string | null,
     trigger: PluginMentionTrigger | null,
   ) => void;
-  /**
-   * Resolves the click action for an inserted mention pill (navigate to a
-   * thread, open a file preview). Omit to render pills as non-interactive
-   * text; returns null per-resource when that mention isn't openable here.
-   */
   resolveLink?: PromptMentionLinkResolver;
 }
 
-/**
- * The command-typeahead half of {@link TypeaheadConfig}. `trigger` is the
- * provider's command char or `null` when the provider has no command
- * surface — in which case the composer never activates a command trigger and
- * the rest of this config is inert.
- *
- * Hosts wire `suggestions` / `isLoading` / `isError` from
- * `useCommandSuggestions`; `onQueryChange` feeds that hook the text typed
- * after the trigger (`null` when no command trigger is active).
- */
 export interface TypeaheadCommandConfig {
-  trigger: PromptMentionCommandTrigger | null;
-  suggestions: readonly ComposerCommandSuggestion[];
+  triggers: readonly PromptMentionCommandTrigger[];
+  suggestions: readonly ProviderCommandSuggestion[];
   isLoading: boolean;
   isError: boolean;
   hasMore: boolean;
   isLoadingMore: boolean;
   loadMore: () => void;
-  /** Called whenever the active command query changes; null when no command trigger is active. */
-  onQueryChange: (query: string | null) => void;
+  onQueryChange: (
+    query: string | null,
+    trigger: PromptMentionCommandTrigger | null,
+  ) => void;
+  onEditorFocus?: () => void;
 }
 
-/**
- * Generalized composer typeahead config covering both trigger kinds. `@`
- * mentions are always available; commands are active only when
- * `command.trigger` is non-null. Hosts supply both halves; the composer picks
- * the active trigger from the caret and renders the matching data source.
- */
 export interface TypeaheadConfig {
   mention: TypeaheadMentionConfig;
   command: TypeaheadCommandConfig;
 }
 
-/**
- * Inert command half: no trigger, no suggestions, no-op query change. Hosts use
- * it as `typeahead.command` until they wire real command data from
- * `useCommandSuggestions`. With `trigger: null` the composer never activates a
- * command trigger, so the rest of the fields are never read.
- */
 export const INERT_TYPEAHEAD_COMMAND_CONFIG: TypeaheadCommandConfig = {
-  trigger: null,
+  triggers: [],
   suggestions: [],
   isLoading: false,
   isError: false,
@@ -285,14 +415,7 @@ export interface AttachmentsConfig {
   projectId?: string;
 }
 
-export interface PromptBoxZenModeConfig {
-  layout?: ZenModeLayout;
-  storageKey?: string | null;
-  resetKey?: string | number;
-  resetOnSubmit?: boolean;
-}
-
-export interface PromptBoxCompactConfig {
+interface PromptBoxCompactConfig {
   isCompact: boolean;
   placeholder?: string;
 }
@@ -304,11 +427,12 @@ export interface HistoryConfig {
   resetKey?: string | number;
 }
 
-export type PromptVoiceState = "idle" | "recording" | "transcribing" | "error";
+type PromptVoiceState = "idle" | "recording" | "transcribing" | "error";
 
 export interface PromptVoiceConfig {
   state: PromptVoiceState;
   isSupported: boolean;
+  unsupportedReason?: VoiceUnsupportedReason | null;
   stream: MediaStream | null;
   start: () => void | Promise<void>;
   stop: () => void;
@@ -316,77 +440,48 @@ export interface PromptVoiceConfig {
 }
 
 export interface PromptBoxHandle {
-  /** Focus the editor and move the caret to the end. */
   focusEnd: () => void;
-  /** Capture the current card height before a controlled layout change. */
   captureHeightForLayoutChange: () => void;
-  /** Insert text at the editor's current cursor position, with smart spacing. */
   insertTextAtCursor: (text: string) => void;
-  /** Return the trimmed text before the cursor, used as voice transcript context. */
   getTextBeforeCursor: () => string | undefined;
+  playVoiceCompletionTransition: () => Promise<void>;
 }
 
 export type { PromptBoxAction } from "./PromptBoxActionsMenu";
 
 export type MentionMenuPlacement = "top" | "bottom";
 
-export interface PromptBoxInternalProps {
+interface PromptBoxInternalProps {
   id?: string;
   value: string;
   mentionRanges: readonly PromptTextMention[];
   onChange: (value: string, mentionRanges: PromptTextMention[]) => void;
   onSubmit: () => void;
+  onEscape?: () => void;
+  blurOnPointerSubmit?: boolean;
   placeholder?: string;
-  className?: string;
-  /** Plugin-owned whole-draft paint sources, in deterministic composition order. */
+  autoFocus?: boolean;
+  allowSoftKeyboardAutoFocus?: boolean;
   textEffects?: readonly ComposerTextEffectSource[];
-  /** Publishes the editor-owned layout to the concrete composer shell. */
   onComposerLayoutChange?: (layout: ComposerView["layout"]) => void;
-  /** Content rendered inside the prompt box card, above the text area. Use
-   * for prominent context that should be impossible to miss — e.g. a
-   * "Reusing existing worktree" banner when env mode is set to reuse. */
   header?: ReactNode;
+  modeHeader?: ReactNode;
   footerStart?: ReactNode;
   submission?: PromptBoxSubmissionConfig;
-  /**
-   * Minimum textarea height in pixels. Defaults to PROMPTBOX_MIN_HEIGHT.
-   * Callers may pass a smaller value to make room for siblings that grow
-   * above the textarea (see FollowUpPromptBox's elastic compensation for
-   * the context banner stack) — total prompt-area height stays constant.
-   */
   minHeight?: number;
   typeahead: TypeaheadConfig;
-  /**
-   * Where the typeahead menu floats relative to the prompt box.
-   * "top" floats it above (used by FollowUp where the prompt sits at the
-   * bottom of the thread), "bottom" floats it below (used by NewThread
-   * where the prompt sits at the top of the project view).
-   */
   mentionMenuPlacement: MentionMenuPlacement;
   attachments?: AttachmentsConfig;
   promptActions?: readonly PromptBoxAction[];
-  /** Suppress plugin composer regions without unmounting the editor. */
   suppressPluginComposerCustomizations?: boolean;
-  zenMode?: PromptBoxZenModeConfig;
-  /** Optional one-line presentation for unfocused mobile follow-up composers. */
+  editorLayout?: ComposerEditorLayout;
+  onCollapse?: () => void;
   compact?: PromptBoxCompactConfig;
-  /** Compact placeholder used when a follow-up composer is narrowed by its container. */
   containerCompactPlaceholder?: string;
-  /**
-   * Changing this after captureHeightForLayoutChange() animates a layout
-   * change that is driven outside this component, such as a container query.
-   */
   heightAnimationKey?: string | number;
   history?: HistoryConfig;
-  /** When omitted, the mic button is hidden. Wrappers wire this via usePromptVoice. */
   voice?: PromptVoiceConfig;
   promptBoxRef?: Ref<PromptBoxHandle>;
-  /**
-   * Changing this re-focuses the editor caret to the end. Used by explicit
-   * draft-restore actions (e.g. editing a queued message) so the user can type
-   * immediately. Unlike the scope autofocus it fires even on coarse pointers,
-   * since it follows a deliberate click.
-   */
   focusEndKey?: string | number;
 }
 
@@ -414,11 +509,6 @@ interface ParsedRichClipboardValue {
   hasMentions: boolean;
   value: PromptEditorValue;
 }
-
-type ZenModeUpdate =
-  | boolean
-  | typeof RESET
-  | ((previous: boolean) => boolean | typeof RESET);
 
 type PromptBoxMouseDownEvent = ReactMouseEvent<HTMLFormElement>;
 
@@ -448,22 +538,33 @@ const PROMPTBOX_INTERACTIVE_TARGET_SELECTOR = [
   "[role='option']",
 ].join(",");
 
-function createTransientZenModeAtom() {
-  const baseAtom = atom(false);
-  return atom(
-    (get) => get(baseAtom),
-    (get, set, update: ZenModeUpdate) => {
-      const currentValue = get(baseAtom);
-      const nextValue =
-        typeof update === "function" ? update(currentValue) : update;
-
-      set(baseAtom, nextValue === RESET ? false : nextValue);
-    },
-  );
-}
-
-function promptEditorValueKey(value: PromptEditorValueKey): string {
-  return JSON.stringify(value);
+export function arePromptEditorValuesEqual(
+  left: PromptEditorValueKey | null,
+  right: PromptEditorValueKey,
+): boolean {
+  if (left === null) return false;
+  if (left.text !== right.text) return false;
+  if (left.mentions === right.mentions) return true;
+  if (left.mentions.length !== right.mentions.length) return false;
+  for (let index = 0; index < left.mentions.length; index += 1) {
+    const leftMention = left.mentions[index]!;
+    const rightMention = right.mentions[index]!;
+    if (leftMention === rightMention) continue;
+    if (
+      leftMention.start !== rightMention.start ||
+      leftMention.end !== rightMention.end
+    ) {
+      return false;
+    }
+    if (
+      leftMention.resource !== rightMention.resource &&
+      JSON.stringify(leftMention.resource) !==
+        JSON.stringify(rightMention.resource)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function normalizePastedPlainText(text: string): string {
@@ -607,7 +708,24 @@ function promptEditorValueFromRichHtml(html: string): ParsedRichClipboardValue {
   const document = new DOMParser().parseFromString(html, "text/html");
   let text = "";
   let hasMentions = false;
+  let listMarkerPending = false;
   const mentions: PromptTextMention[] = [];
+
+  const flushListMarker = () => {
+    if (!listMarkerPending) {
+      return;
+    }
+    listMarkerPending = false;
+    text += RICH_PASTE_LIST_MARKER;
+  };
+
+  const appendText = (appendedText: string) => {
+    if (appendedText.length === 0) {
+      return;
+    }
+    flushListMarker();
+    text += appendedText;
+  };
 
   const appendNewline = () => {
     text = text.replace(/[ \t]+$/u, "");
@@ -619,12 +737,15 @@ function promptEditorValueFromRichHtml(html: string): ParsedRichClipboardValue {
   const appendCollapsedText = (rawText: string) => {
     const collapsedText = rawText.replace(/\s+/gu, " ");
     if (collapsedText.trim().length === 0) {
+      if (listMarkerPending) {
+        return;
+      }
       if (text.length > 0 && !/[\s]$/u.test(text)) {
-        text += " ";
+        appendText(" ");
       }
       return;
     }
-    text += collapsedText;
+    appendText(collapsedText);
   };
 
   const appendClipboardMention = (element: Element): boolean => {
@@ -633,8 +754,9 @@ function promptEditorValueFromRichHtml(html: string): ParsedRichClipboardValue {
       return false;
     }
 
+    flushListMarker();
     const start = text.length;
-    text += payload.serializedText;
+    appendText(payload.serializedText);
     mentions.push({
       start,
       end: text.length,
@@ -654,7 +776,7 @@ function promptEditorValueFromRichHtml(html: string): ParsedRichClipboardValue {
     if (node.nodeType === Node.TEXT_NODE) {
       const rawText = node.textContent ?? "";
       if (preserveWhitespace) {
-        text += normalizePastedPlainText(rawText);
+        appendText(normalizePastedPlainText(rawText));
         return;
       }
       appendCollapsedText(rawText);
@@ -679,14 +801,15 @@ function promptEditorValueFromRichHtml(html: string): ParsedRichClipboardValue {
     }
     if (tagName === "PRE") {
       appendNewline();
-      text += normalizePastedPlainText(node.textContent ?? "");
+      appendText(normalizePastedPlainText(node.textContent ?? ""));
       appendNewline();
       return;
     }
     if (tagName === "LI") {
       appendNewline();
-      text += "- ";
+      listMarkerPending = true;
       visitChildren(node, preserveWhitespace);
+      listMarkerPending = false;
       appendNewline();
       return;
     }
@@ -774,7 +897,7 @@ function revealPromptEditorSelection({
 
   let selectionRect: ReturnType<Editor["view"]["coordsAtPos"]>;
   try {
-    selectionRect = editor.view.coordsAtPos(editor.state.selection.to);
+    selectionRect = editor.view.coordsAtPos(editor.state.selection.head);
   } catch {
     return;
   }
@@ -1041,17 +1164,48 @@ function focusEditorAtEnd(editor: Editor): void {
   editor.view.focus();
 }
 
+const SAFARI_POST_COMPOSITION_KEYDOWN_WINDOW_MS = 500;
+
+function isIPadOSWebKit(): boolean {
+  if (typeof navigator === "undefined") return false;
+
+  const isAppleWebKit =
+    /Apple Computer/u.test(navigator.vendor) &&
+    /\bAppleWebKit\//u.test(navigator.userAgent);
+  const isIPad =
+    navigator.platform === "iPad" ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 2);
+  return isAppleWebKit && isIPad;
+}
+
+function usePostCompositionKeyDownEvents(): WeakSet<KeyboardEvent> {
+  const ref = useRef<WeakSet<KeyboardEvent> | null>(null);
+  ref.current ??= new WeakSet<KeyboardEvent>();
+  return ref.current;
+}
+
+function isIPadHardwareEnterCandidate(event: KeyboardEvent): boolean {
+  return (
+    event.key === "Enter" &&
+    (event.code === "Enter" || event.code === "NumpadEnter")
+  );
+}
+
 export function PromptBoxInternal({
   id,
   value,
   mentionRanges,
   onChange,
   onSubmit,
+  onEscape,
+  blurOnPointerSubmit = false,
   placeholder = "Ask anything. @ to mention files, folders, or sections",
-  className,
+  autoFocus = true,
+  allowSoftKeyboardAutoFocus = false,
   textEffects,
   onComposerLayoutChange,
   header,
+  modeHeader,
   footerStart,
   submission = {},
   minHeight = PROMPTBOX_MIN_HEIGHT,
@@ -1060,7 +1214,8 @@ export function PromptBoxInternal({
   attachments: attachmentConfig = {},
   promptActions,
   suppressPluginComposerCustomizations = false,
-  zenMode = {},
+  editorLayout = "thread",
+  onCollapse,
   compact,
   containerCompactPlaceholder,
   heightAnimationKey,
@@ -1073,6 +1228,9 @@ export function PromptBoxInternal({
   const {
     isSubmitting = false,
     disabled: submitDisabled = false,
+    disabledReason: submitDisabledReason,
+    label: submitLabel,
+    icon: submitIcon,
     title: submitTitle = "Submit (Enter)",
     isRunning = false,
     onStop,
@@ -1080,19 +1238,24 @@ export function PromptBoxInternal({
   } = submission;
   const {
     triggers: mentionTriggerChars = DEFAULT_TYPEAHEAD_MENTION_TRIGGERS,
-    suggestions: mentionSuggestions,
+    results: mentionResults,
     isLoading: mentionLoading,
     isError: mentionError,
     onQueryChange: onMentionQueryChange,
     resolveLink: mentionResolveLink,
   } = typeahead.mention;
   const {
-    trigger: commandTriggerChar,
+    triggers: commandTriggerChars,
     suggestions: commandSuggestions,
     isLoading: commandLoading,
     isError: commandError,
     onQueryChange: onCommandQueryChange,
+    onEditorFocus: onCommandEditorFocus,
   } = typeahead.command;
+  const onCommandEditorFocusRef = useRef(onCommandEditorFocus);
+  useEffect(() => {
+    onCommandEditorFocusRef.current = onCommandEditorFocus;
+  }, [onCommandEditorFocus]);
   const {
     items: attachments = [],
     isAttaching = false,
@@ -1101,18 +1264,17 @@ export function PromptBoxInternal({
     onRemove: onRemoveAttachment,
     projectId: attachmentProjectId,
   } = attachmentConfig;
-  const {
-    layout: zenModeLayout = "thread",
-    storageKey: zenModeStorageKey,
-    resetKey: zenModeResetKey,
-    resetOnSubmit: resetZenModeOnSubmit = false,
-  } = zenMode;
   const isPointerCoarse = usePointerCoarse();
-  const canSubmitWithEnterKey = !isPointerCoarse;
+  const isIPadOSWebKitDevice = useMemo(isIPadOSWebKit, []);
   const editorEnterKeyHint = isPointerCoarse ? "enter" : "send";
-  // Passive text autofocus opens the soft keyboard on coarse-pointer devices.
-  const shouldAvoidSoftKeyboardAutofocus = isPointerCoarse;
+  const shouldAvoidSoftKeyboardAutofocus =
+    isPointerCoarse && !allowSoftKeyboardAutoFocus;
   const formRef = useRef<HTMLFormElement>(null);
+  const typeaheadMenuRef = useRef<HTMLDivElement>(null);
+  const reportQueuedEditorTypeaheadLayout = useContext(
+    QueuedEditorTypeaheadLayoutContext,
+  );
+  const blurAfterPointerSubmitRef = useRef(false);
   const heightAnimationFromRef = useRef<number | null>(null);
   const capturePromptBoxHeight = useCallback(() => {
     const formElement = formRef.current;
@@ -1143,16 +1305,14 @@ export function PromptBoxInternal({
   const mentionRangesRef = useRef<readonly PromptTextMention[]>(mentionRanges);
   const placeholderRef = useRef(placeholder);
   const skipEditorChangeRef = useRef(false);
-  const editorValueKeyRef = useRef("");
+  const lastSyncedEditorValueRef = useRef<PromptEditorValueKey | null>(null);
   const triggerKeyRef = useRef("");
-  const handleEditorKeyDownRef = useRef<(event: KeyboardEvent) => boolean>(
-    () => false,
-  );
-  // The TipTap editor is created once; its `onUpdate`/`onSelectionUpdate`/click
-  // handlers close over the first `syncTriggerState`. `syncTriggerState`
-  // depends on the active trigger set, which changes when the thread's provider
-  // (command trigger) changes — so route those handlers through a ref kept
-  // pointed at the latest closure, mirroring `handleEditorKeyDownRef`.
+  const handleEditorKeyDownRef = useRef<
+    (event: KeyboardEvent, isOriginalIPadHardwareEnter?: boolean) => boolean
+  >(() => false);
+  const compositionEndedAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const postCompositionKeyDownEvents = usePostCompositionKeyDownEvents();
+  const dispatchAppCommandKey = useAppCommandKeyDispatch();
   const syncTriggerStateRef = useRef<(editor: Editor) => void>(() => {});
   const onAttachFilesRef = useRef(onAttachFiles);
   const dismissedTriggerRef = useRef<DismissedTriggerRange | null>(null);
@@ -1160,7 +1320,9 @@ export function PromptBoxInternal({
   const [activeTrigger, setActiveTrigger] = useState<ActiveTrigger | null>(
     null,
   );
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedSuggestionKey, setSelectedSuggestionKey] = useState<
+    string | null
+  >(null);
   const [expandedImageIndex, setExpandedImageIndex] = useState<number | null>(
     null,
   );
@@ -1171,50 +1333,141 @@ export function PromptBoxInternal({
     useState<PromptDraftState | null>(null);
   const [recalledHistoryDraft, setRecalledHistoryDraft] =
     useState<PromptDraftState | null>(null);
-  const resolvedZenModeStorageKey =
-    zenModeStorageKey ?? ZEN_MODE_STORAGE_KEY[zenModeLayout];
-  const zenModeAtom = useMemo(
-    () =>
-      resolvedZenModeStorageKey
-        ? atomWithStorage<boolean>(
-            resolvedZenModeStorageKey,
-            false,
-            createJsonLocalStorage<boolean>(),
-            {
-              getOnInit: true,
-            },
-          )
-        : createTransientZenModeAtom(),
-    [resolvedZenModeStorageKey],
-  );
-  const [isZenMode, setIsZenMode] = useAtom(zenModeAtom);
+  const hasActiveHistorySessionRef = useRef(false);
   const isVoiceRecording = voice?.state === "recording";
   const isVoiceProcessing = voice?.state === "transcribing";
   const showVoiceActionGroup = isVoiceRecording || isVoiceProcessing;
-  const isVoiceBusy = showVoiceActionGroup;
-  // Zen styling is suppressed while the voice bar shows, since the box
-  // collapses to the pill instead.
-  const showZenLayout = isZenMode && !showVoiceActionGroup;
+  const voiceActionState = isVoiceRecording
+    ? "recording"
+    : isVoiceProcessing
+      ? "transcribing"
+      : null;
+  const lastVoiceActionStateRef = useRef<"recording" | "transcribing">(
+    voiceActionState ?? "recording",
+  );
+  const renderedVoiceActionState =
+    voiceActionState ?? lastVoiceActionStateRef.current;
+  useLayoutEffect(() => {
+    if (voiceActionState !== null) {
+      lastVoiceActionStateRef.current = voiceActionState;
+    }
+  }, [voiceActionState]);
+  const [isVoiceActionPresent, setIsVoiceActionPresent] =
+    useState(showVoiceActionGroup);
+  const [voiceActionTransition, setVoiceActionTransition] =
+    useState<VoiceActionTransition>(
+      showVoiceActionGroup ? "active" : "exiting",
+    );
+  const isVoiceActionVisible = voiceActionTransition === "active";
+  const wasVoiceActionShownRef = useRef(showVoiceActionGroup);
+  const voiceActionRevealFrameRef = useRef<number | null>(null);
+  const voiceActionRemovalTimeoutRef = useRef<number | null>(null);
+  const voiceCompletionTimeoutRef = useRef<number | null>(null);
+  const voiceCompletionPromiseRef = useRef<Promise<void> | null>(null);
+  const voiceCompletionResolveRef = useRef<(() => void) | null>(null);
+
+  useLayoutEffect(() => {
+    const wasVoiceActionShown = wasVoiceActionShownRef.current;
+    wasVoiceActionShownRef.current = showVoiceActionGroup;
+    if (voiceActionRevealFrameRef.current !== null) {
+      window.cancelAnimationFrame(voiceActionRevealFrameRef.current);
+      voiceActionRevealFrameRef.current = null;
+    }
+    if (voiceActionRemovalTimeoutRef.current !== null) {
+      window.clearTimeout(voiceActionRemovalTimeoutRef.current);
+      voiceActionRemovalTimeoutRef.current = null;
+    }
+
+    if (showVoiceActionGroup) {
+      setIsVoiceActionPresent(true);
+      if (wasVoiceActionShown || getMediaQuerySnapshot(REDUCED_MOTION_QUERY)) {
+        setVoiceActionTransition("active");
+        return;
+      }
+      setVoiceActionTransition("entering");
+      voiceActionRevealFrameRef.current = window.requestAnimationFrame(() => {
+        voiceActionRevealFrameRef.current = null;
+        setVoiceActionTransition("active");
+      });
+      return;
+    }
+
+    setVoiceActionTransition("exiting");
+    if (!wasVoiceActionShown) {
+      setIsVoiceActionPresent(false);
+      return;
+    }
+    if (getMediaQuerySnapshot(REDUCED_MOTION_QUERY)) {
+      setIsVoiceActionPresent(false);
+      return;
+    }
+    voiceActionRemovalTimeoutRef.current = window.setTimeout(() => {
+      voiceActionRemovalTimeoutRef.current = null;
+      setIsVoiceActionPresent(false);
+    }, VOICE_ACTION_TRANSITION_MS);
+  }, [showVoiceActionGroup]);
+
+  useEffect(
+    () => () => {
+      if (voiceActionRevealFrameRef.current !== null) {
+        window.cancelAnimationFrame(voiceActionRevealFrameRef.current);
+      }
+      if (voiceActionRemovalTimeoutRef.current !== null) {
+        window.clearTimeout(voiceActionRemovalTimeoutRef.current);
+      }
+      if (voiceCompletionTimeoutRef.current !== null) {
+        window.clearTimeout(voiceCompletionTimeoutRef.current);
+      }
+      voiceCompletionResolveRef.current?.();
+    },
+    [],
+  );
+
+  const playVoiceCompletionTransition = useCallback((): Promise<void> => {
+    if (voiceActionRevealFrameRef.current !== null) {
+      window.cancelAnimationFrame(voiceActionRevealFrameRef.current);
+      voiceActionRevealFrameRef.current = null;
+    }
+    setVoiceActionTransition("exiting");
+    if (shouldFinishVoiceCompletionTransitionImmediately()) {
+      if (voiceCompletionTimeoutRef.current !== null) {
+        window.clearTimeout(voiceCompletionTimeoutRef.current);
+        voiceCompletionTimeoutRef.current = null;
+      }
+      const resolvePendingTransition = voiceCompletionResolveRef.current;
+      voiceCompletionPromiseRef.current = null;
+      voiceCompletionResolveRef.current = null;
+      resolvePendingTransition?.();
+      return Promise.resolve();
+    }
+    if (voiceCompletionPromiseRef.current) {
+      return voiceCompletionPromiseRef.current;
+    }
+
+    const transition = new Promise<void>((resolve) => {
+      voiceCompletionResolveRef.current = resolve;
+      voiceCompletionTimeoutRef.current = window.setTimeout(() => {
+        voiceCompletionTimeoutRef.current = null;
+        voiceCompletionPromiseRef.current = null;
+        voiceCompletionResolveRef.current = null;
+        resolve();
+      }, VOICE_ACTION_TRANSITION_MS);
+    });
+    voiceCompletionPromiseRef.current = transition;
+    return transition;
+  }, []);
   const showCompactLayout =
-    compact?.isCompact === true && !showVoiceActionGroup && !isZenMode;
+    compact?.isCompact === true && !showVoiceActionGroup;
   const effectivePlaceholder = showCompactLayout
     ? (compact.placeholder ?? placeholder)
     : placeholder;
   const pluginComposerHost = usePluginComposerHost();
-  const { composerCustomizations } = usePluginSlots();
   const composerInputLocked = useComposerInputLock(
     pluginComposerHost?.textEffectKey ?? null,
   );
-  const composerLayout = showCompactLayout
-    ? "compact"
-    : showZenLayout
-      ? "zen"
-      : "expanded";
+  const composerLayout = showCompactLayout ? "compact" : "expanded";
   const localComposerView = usePluginComposerViewModel({
-    scope: pluginComposerHost?.scope ?? {
-      kind: "new-thread",
-      projectId: null,
-    },
+    scope: pluginComposerHost?.scope ?? DEFAULT_COMPOSER_SCOPE,
     layout: composerLayout,
     text: value,
     attachmentCount: attachments.length,
@@ -1224,41 +1477,30 @@ export function PromptBoxInternal({
   const composerView = useOptionalPluginComposerView() ?? localComposerView;
   const composerViewRef = useRef(composerView);
   composerViewRef.current = composerView;
+  const composerScopeKey = composerScopeIdentity(composerView.scope);
+  const resolvedComposerEditor = useResolvedComposerEditor(
+    suppressPluginComposerCustomizations ? null : composerView.scope.kind,
+  );
   useEffect(() => {
     onComposerLayoutChange?.(composerLayout);
   }, [composerLayout, onComposerLayoutChange]);
   const pluginRichTextContributions = useMemo(() => {
-    if (suppressPluginComposerCustomizations) {
-      return {
-        sources: [] as readonly PromptDecorationSource[],
-        observers: [] as readonly PromptDraftObserver[],
-      };
-    }
-
     const sources: PromptDecorationSource[] = [];
     const observers: PromptDraftObserver[] = [];
-    for (const customization of composerCustomizationsForScope(
-      composerCustomizations,
-      composerView.scope.kind,
-    )) {
-      const richText = customization.richText;
-      if (richText === undefined) continue;
-      const sourceId = `${customization.pluginId}/${customization.id}`;
-      if (richText.effects !== undefined && richText.effects.length > 0) {
-        sources.push({
-          id: sourceId,
-          generation: customization.generation,
-          pluginId: customization.pluginId,
-          effects: richText.effects,
-        });
-      }
-      if (richText.onDraftChange !== undefined) {
-        observers.push({
-          id: sourceId,
-          getView: () => composerViewRef.current,
-          onDraftChange: richText.onDraftChange,
-        });
-      }
+    for (const contribution of resolvedComposerEditor.effects) {
+      sources.push({
+        id: `${contribution.pluginId}/${contribution.customizationId}`,
+        generation: contribution.generation,
+        pluginId: contribution.pluginId,
+        effects: contribution.effects,
+      });
+    }
+    for (const contribution of resolvedComposerEditor.observers) {
+      observers.push({
+        id: `${contribution.pluginId}/${contribution.customizationId}`,
+        getView: () => composerViewRef.current,
+        onDraftChange: contribution.onDraftChange,
+      });
     }
     for (const effectSource of textEffects ?? []) {
       const className = effectSource.effect.className;
@@ -1278,20 +1520,13 @@ export function PromptBoxInternal({
       });
     }
     return { sources, observers };
-  }, [
-    composerCustomizations,
-    composerView.scope,
-    suppressPluginComposerCustomizations,
-    textEffects,
-  ]);
+  }, [resolvedComposerEditor, textEffects]);
   const pluginDecorationSourcesRef = useRef(
     pluginRichTextContributions.sources,
   );
   pluginDecorationSourcesRef.current = pluginRichTextContributions.sources;
   const pluginDraftObserversRef = useRef(pluginRichTextContributions.observers);
   pluginDraftObserversRef.current = pluginRichTextContributions.observers;
-  const pluginPlusMenuItems =
-    usePluginComposerPlusMenuContributions(composerView);
   const focusScopeKey = history?.resetKey;
   const onChangeRef = useRef(onChange);
 
@@ -1344,35 +1579,37 @@ export function PromptBoxInternal({
     };
   }, []);
 
-  // Active trigger set: mention triggers are always watched; the provider's
-  // command trigger joins them when present.
   const triggers = useMemo<TypeaheadTrigger[]>(() => {
     const mentionTriggers = mentionTriggerChars.map((char) => ({
       char,
       kind: "mention" as const,
     }));
-    if (commandTriggerChar === null) {
+    if (commandTriggerChars.length === 0) {
       return mentionTriggers;
     }
-    return [...mentionTriggers, { char: commandTriggerChar, kind: "command" }];
-  }, [commandTriggerChar, mentionTriggerChars]);
+    return [
+      ...mentionTriggers,
+      ...commandTriggerChars.map((char) => ({
+        char,
+        kind: "command" as const,
+      })),
+    ];
+  }, [commandTriggerChars, mentionTriggerChars]);
 
-  // Fan the active query out to the matching data source and null the other,
-  // so switching from `@foo` to `/bar` (or vice versa) clears the stale query.
   const dispatchTriggerQuery = useCallback(
     (active: ActiveTrigger | null) => {
       if (active?.kind === "mention") {
         onMentionQueryChange(active.query, active.char);
-        onCommandQueryChange(null);
+        onCommandQueryChange(null, null);
         return;
       }
       if (active?.kind === "command") {
-        onCommandQueryChange(active.query);
+        onCommandQueryChange(active.query, active.char);
         onMentionQueryChange(null, null);
         return;
       }
       onMentionQueryChange(null, null);
-      onCommandQueryChange(null);
+      onCommandQueryChange(null, null);
     },
     [onCommandQueryChange, onMentionQueryChange],
   );
@@ -1380,11 +1617,21 @@ export function PromptBoxInternal({
   const syncTriggerState = useCallback(
     (editor: Editor) => {
       const caretPosition = editor.state.selection.from;
-      const dismissedTrigger = dismissedTriggerRef.current;
+      let dismissedTrigger = dismissedTriggerRef.current;
       const isRestoringAppliedMention =
         isRestoringAppliedMentionRef.current && dismissedTrigger !== null;
-
+      const detectedTrigger = findActiveTrigger(editor, triggers);
       if (dismissedTrigger && !isRestoringAppliedMention) {
+        if (
+          !dismissedTrigger.hasLeftRange &&
+          detectedTrigger?.from === dismissedTrigger.start
+        ) {
+          dismissedTrigger = {
+            ...dismissedTrigger,
+            end: Math.max(dismissedTrigger.end, caretPosition),
+          };
+          dismissedTriggerRef.current = dismissedTrigger;
+        }
         const isWithinDismissedRange =
           caretPosition >= dismissedTrigger.start &&
           caretPosition <= dismissedTrigger.end;
@@ -1407,15 +1654,13 @@ export function PromptBoxInternal({
             caretPosition <= dismissedTriggerRef.current.end)),
       );
 
-      const nextTrigger = shouldSuppressTrigger
-        ? null
-        : findActiveTrigger(editor, triggers);
+      const nextTrigger = shouldSuppressTrigger ? null : detectedTrigger;
       const nextKey = nextTrigger
         ? `${nextTrigger.kind}:${nextTrigger.from}:${nextTrigger.to}:${nextTrigger.query}`
         : "";
       if (nextKey !== triggerKeyRef.current) {
         triggerKeyRef.current = nextKey;
-        setSelectedIndex(0);
+        setSelectedSuggestionKey(null);
       }
       setActiveTrigger(nextTrigger);
 
@@ -1428,10 +1673,6 @@ export function PromptBoxInternal({
     syncTriggerStateRef.current = syncTriggerState;
   }, [syncTriggerState]);
 
-  // Markdown rich-text formatting (headings/lists/marks + their live input
-  // rules) is opt-in; the default-OFF preference keeps the prompt box plain
-  // text. Toggling rebuilds the editor (see the `[richTextEditing]` deps below)
-  // so the schema and input rules switch immediately.
   const [richTextEditing] = useRichTextEditingPreference();
   const editorExtensions = useMemo(
     () =>
@@ -1444,22 +1685,32 @@ export function PromptBoxInternal({
     [richTextEditing],
   );
 
+  const initialEditorContent = useMemo(() => {
+    const initialValue: PromptEditorValueKey = {
+      text: value,
+      mentions: mentionRanges,
+    };
+    return {
+      value: initialValue,
+      content: promptEditorContentFromValue(initialValue, {
+        richTextMarkdown: richTextEditing,
+      }),
+    };
+    // oxlint-disable-next-line react/exhaustive-deps -- value/mentionRanges are read once per editor instance on purpose (see above).
+  }, [richTextEditing]);
+
   const editor = useEditor(
     {
       extensions: editorExtensions,
-      content: promptEditorContentFromValue(
-        {
-          text: value,
-          mentions: mentionRanges,
-        },
-        { richTextMarkdown: richTextEditing },
-      ),
+      content: initialEditorContent.content,
       immediatelyRender: false,
       editorProps: {
         attributes: {
           "aria-label": effectivePlaceholder,
           "data-placeholder": effectivePlaceholder,
-          ...(onModifierSubmit ? { "aria-keyshortcuts": "Meta+Enter" } : {}),
+          ...(onModifierSubmit
+            ? { "aria-keyshortcuts": modifierSubmitShortcutAria() }
+            : {}),
           autocomplete: "off",
           class: cn(
             "min-h-full whitespace-pre-wrap break-words outline-none",
@@ -1475,6 +1726,10 @@ export function PromptBoxInternal({
           auxclick: (_view, event) => {
             return suppressPromptEditorAnchorActivation(event);
           },
+          focus: () => {
+            onCommandEditorFocusRef.current?.();
+            return false;
+          },
           blur: () => {
             triggerKeyRef.current = "";
             if (dismissedTriggerRef.current) {
@@ -1485,7 +1740,7 @@ export function PromptBoxInternal({
             }
             setActiveTrigger(null);
             onMentionQueryChange(null, null);
-            onCommandQueryChange(null);
+            onCommandQueryChange(null, null);
             return false;
           },
           cut: () => {
@@ -1495,6 +1750,34 @@ export function PromptBoxInternal({
               removeEmptyBlockquotes(currentEditor);
             });
             return false;
+          },
+          compositionend: (_view, event) => {
+            if (!_view.composing) return false;
+            compositionEndedAtRef.current = event.timeStamp;
+            return false;
+          },
+          keydown: (_view, event) => {
+            if (
+              !_view.editable ||
+              !isIPadOSWebKitDevice ||
+              !isIPadHardwareEnterCandidate(event) ||
+              _view.composing ||
+              event.isComposing ||
+              event.keyCode === 229
+            ) {
+              return false;
+            }
+
+            if (
+              Math.abs(event.timeStamp - compositionEndedAtRef.current) <
+              SAFARI_POST_COMPOSITION_KEYDOWN_WINDOW_MS
+            ) {
+              compositionEndedAtRef.current = Number.NEGATIVE_INFINITY;
+              postCompositionKeyDownEvents.add(event);
+              return false;
+            }
+
+            return handleEditorKeyDownRef.current(event, true);
           },
           click: (_view, event) => {
             return suppressPromptEditorAnchorActivation(event);
@@ -1520,7 +1803,6 @@ export function PromptBoxInternal({
           if (attachFiles && pastedFiles.length > 0) {
             event.preventDefault();
             void attachFiles(pastedFiles);
-            return true;
           }
 
           const plainText = event.clipboardData?.getData("text/plain") ?? "";
@@ -1539,12 +1821,17 @@ export function PromptBoxInternal({
               promptEditorContentFromValue(pastedValue, {
                 richTextMarkdown: richTextEditing,
               }).content ?? [];
-            currentEditor?.chain().focus().insertContent(pastedContent).run();
+            currentEditor
+              ?.chain()
+              .focus()
+              .insertContent(pastedContent)
+              .setMeta("uiEvent", "paste")
+              .run();
             if (currentEditor && !currentEditor.isDestroyed) {
               const nextValue = trimTrailingPromptNewlines(
                 promptEditorValueFromDoc(currentEditor.state.doc),
               );
-              editorValueKeyRef.current = promptEditorValueKey(nextValue);
+              lastSyncedEditorValueRef.current = nextValue;
               onChangeRef.current(nextValue.text, nextValue.mentions);
             }
             return true;
@@ -1554,7 +1841,9 @@ export function PromptBoxInternal({
             event.clipboardData ?? null,
             promptActions,
           );
-          if (pastedValue === null) return false;
+          if (pastedValue === null) {
+            return attachFiles !== undefined && pastedFiles.length > 0;
+          }
 
           event.preventDefault();
           if (pastedValue.text.length === 0) return true;
@@ -1563,41 +1852,63 @@ export function PromptBoxInternal({
             ?.chain()
             .focus()
             .insertContent(promptEditorInlineContentFromValue(pastedValue))
+            .setMeta("uiEvent", "paste")
             .run();
           return true;
         },
       },
       onCreate({ editor: createdEditor }) {
         editorRef.current = createdEditor;
-        editorValueKeyRef.current = promptEditorValueKey({
-          text: value,
-          mentions: mentionRanges,
-        });
+        lastSyncedEditorValueRef.current = initialEditorContent.value;
       },
-      onSelectionUpdate({ editor: updatedEditor }) {
+      onSelectionUpdate({ editor: updatedEditor, transaction }) {
+        if (transaction.docChanged) return;
         syncTriggerStateRef.current(updatedEditor);
         scheduleRevealEditorSelection();
       },
-      onUpdate({ editor: updatedEditor }) {
+      onUpdate({ editor: updatedEditor, transaction }) {
         if (skipEditorChangeRef.current) return;
+        const dismissedTrigger = dismissedTriggerRef.current;
+        if (
+          dismissedTrigger !== null &&
+          transaction.docChanged &&
+          !isRestoringAppliedMentionRef.current
+        ) {
+          const mappedStart = transaction.mapping.mapResult(
+            dismissedTrigger.start,
+            1,
+          );
+          dismissedTriggerRef.current = mappedStart.deleted
+            ? null
+            : {
+                ...dismissedTrigger,
+                start: mappedStart.pos,
+                end: transaction.mapping.map(dismissedTrigger.end, -1),
+              };
+        }
         const nextValue = promptEditorValueFromDoc(updatedEditor.state.doc);
-        editorValueKeyRef.current = promptEditorValueKey(nextValue);
+        lastSyncedEditorValueRef.current = nextValue;
         onChangeRef.current(nextValue.text, nextValue.mentions);
         syncTriggerStateRef.current(updatedEditor);
-        scheduleRevealEditorSelection();
+        if (transaction.getMeta("uiEvent") !== undefined) {
+          scheduleRevealEditorSelection();
+        }
       },
-      // Rebuild the editor when the rich-text preference toggles so the schema
-      // and input rules switch. The editor is otherwise created once; its
-      // handlers route through refs (above) to stay current without rebuilding.
     },
     [richTextEditing],
   );
 
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
-    const editable = !composerInputLocked;
+    const editable = !composerInputLocked && !showVoiceActionGroup;
     if (editor.isEditable !== editable) editor.setEditable(editable);
-  }, [composerInputLocked, editor]);
+    editor.view.dom.tabIndex = editable ? 0 : -1;
+    if (editable) {
+      editor.view.dom.removeAttribute("aria-readonly");
+    } else {
+      editor.view.dom.setAttribute("aria-readonly", "true");
+    }
+  }, [composerInputLocked, editor, showVoiceActionGroup]);
 
   useEffect(() => {
     editorRef.current = editor;
@@ -1606,7 +1917,7 @@ export function PromptBoxInternal({
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
     refreshPromptDecorations(editor);
-  }, [editor, pluginRichTextContributions]);
+  }, [composerScopeKey, editor, pluginRichTextContributions]);
 
   useLayoutEffect(() => {
     if (!pendingFocusEndRef.current) return;
@@ -1632,8 +1943,14 @@ export function PromptBoxInternal({
   }, [editor, editorEnterKeyHint, effectivePlaceholder]);
 
   useEffect(() => {
-    if (shouldAvoidSoftKeyboardAutofocus) return;
     if (!editor) return;
+    if (!autoFocus) {
+      if (editor.view.dom.contains(document.activeElement)) {
+        blurPromptEditor(editor);
+      }
+      return;
+    }
+    if (shouldAvoidSoftKeyboardAutofocus) return;
 
     const focusEditor = () => {
       if (editor.isDestroyed) return;
@@ -1649,6 +1966,7 @@ export function PromptBoxInternal({
     const handle = window.requestAnimationFrame(focusEditor);
     return () => window.cancelAnimationFrame(handle);
   }, [
+    autoFocus,
     editor,
     focusScopeKey,
     scheduleRevealEditorSelection,
@@ -1669,10 +1987,14 @@ export function PromptBoxInternal({
       text: value,
       mentions: mentionRanges,
     };
-    const nextKey = promptEditorValueKey(nextValue);
-    if (nextKey === editorValueKeyRef.current) {
+    if (
+      arePromptEditorValuesEqual(lastSyncedEditorValueRef.current, nextValue)
+    ) {
       return;
     }
+
+    dismissedTriggerRef.current = null;
+    triggerKeyRef.current = "";
 
     try {
       skipEditorChangeRef.current = true;
@@ -1681,7 +2003,7 @@ export function PromptBoxInternal({
           richTextMarkdown: richTextEditing,
         }),
       );
-      editorValueKeyRef.current = nextKey;
+      lastSyncedEditorValueRef.current = nextValue;
     } finally {
       skipEditorChangeRef.current = false;
     }
@@ -1696,13 +2018,6 @@ export function PromptBoxInternal({
     value,
   ]);
 
-  // An explicit draft-restore action (e.g. editing a queued message) bumps
-  // `focusEndKey` so the caret lands at the END of the restored text. It is a
-  // layout effect defined AFTER the layout content-sync effect above, so the
-  // editor has already applied `setContent` for the new draft in the same
-  // commit. Mobile web deliberately does not take focus here: an action that
-  // opens or updates a composer must not summon the soft keyboard over the
-  // destination surface.
   const lastFocusEndKeyRef = useRef(focusEndKey);
   useLayoutEffect(() => {
     if (focusEndKey === undefined) return;
@@ -1717,20 +2032,13 @@ export function PromptBoxInternal({
     scheduleRevealEditorSelection();
   }, [editor, focusEndKey, isPointerCoarse, scheduleRevealEditorSelection]);
 
-  useEffect(() => {
-    if (zenModeResetKey === undefined) return;
-    if (resolvedZenModeStorageKey) {
-      setIsZenMode(RESET);
-      return;
-    }
-    setIsZenMode(false);
-  }, [resolvedZenModeStorageKey, setIsZenMode, zenModeResetKey]);
-
   useLayoutEffect(() => {
     scheduleRevealEditorSelection();
-  }, [isZenMode, minHeight, scheduleRevealEditorSelection]);
+  }, [minHeight, scheduleRevealEditorSelection]);
 
   const resetHistorySession = useCallback(() => {
+    if (!hasActiveHistorySessionRef.current) return;
+    hasActiveHistorySessionRef.current = false;
     setActiveHistoryIndex(null);
     setTemporaryHistoryDraft(null);
     setRecalledHistoryDraft(null);
@@ -1780,7 +2088,7 @@ export function PromptBoxInternal({
     const formElement = formRef.current;
     if (fromHeight === null || !formElement) return;
     heightAnimationFromRef.current = null;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (getMediaQuerySnapshot(REDUCED_MOTION_QUERY)) return;
 
     const previousTransition = formElement.style.transition;
     const previousWillChange = formElement.style.willChange;
@@ -1795,9 +2103,6 @@ export function PromptBoxInternal({
     }
     formElement.style.height = `${fromHeight}px`;
     formElement.getBoundingClientRect();
-    // The next layout is already mounted while the card still has its old
-    // height. Clip it for the whole tween so footer controls are revealed by
-    // the moving border instead of briefly painting outside the card.
     formElement.style.overflow = "hidden";
     formElement.style.willChange = "height";
     formElement.style.transition =
@@ -1823,7 +2128,7 @@ export function PromptBoxInternal({
     formElement.addEventListener("transitionend", handleTransitionEnd);
 
     return cleanup;
-  }, [heightAnimationKey, isZenMode, showCompactLayout, zenModeLayout]);
+  }, [heightAnimationKey, showCompactLayout]);
 
   const trimmedValue = value.trim();
   const hasAttachments = attachments.length > 0;
@@ -1840,22 +2145,29 @@ export function PromptBoxInternal({
       isError: commandError,
       isLoadingMore: commandIsLoadingMore,
     });
+  const activeCommandQuery =
+    activeTrigger?.kind === "command" ? activeTrigger.query : "";
   const orderedCommandSuggestions = useMemo(
-    () => orderCommandSuggestionsBySection(commandSuggestions),
-    [commandSuggestions],
+    () => orderCommandSuggestions(commandSuggestions, activeCommandQuery),
+    [activeCommandQuery, commandSuggestions],
   );
-  // The suggestion list driving keyboard nav + Enter/Tab apply for whichever
-  // trigger is active. Empty when no trigger is open. Memoized so the keyboard
-  // handler's useCallback identity is stable across renders.
   const activeSuggestions = useMemo<readonly TypeaheadSuggestion[]>(
     () =>
       activeTriggerKind === "command"
         ? orderedCommandSuggestions
         : activeTriggerKind === "mention"
-          ? mentionSuggestions
+          ? mentionResults.suggestions
           : [],
-    [activeTriggerKind, mentionSuggestions, orderedCommandSuggestions],
+    [activeTriggerKind, mentionResults.suggestions, orderedCommandSuggestions],
   );
+  const selectedSuggestionIndex = useMemo(() => {
+    if (selectedSuggestionKey === null) return -1;
+    return activeSuggestions.findIndex(
+      (suggestion) =>
+        typeaheadSuggestionKey(suggestion) === selectedSuggestionKey,
+    );
+  }, [activeSuggestions, selectedSuggestionKey]);
+  const selectedIndex = Math.max(0, selectedSuggestionIndex);
 
   const activeMentionQuery =
     activeTrigger?.kind === "mention" ? activeTrigger.query.trim() : "";
@@ -1866,7 +2178,7 @@ export function PromptBoxInternal({
         ? { kind: "loading" }
         : mentionError
           ? { kind: "error" }
-          : { kind: "results", suggestions: mentionSuggestions };
+          : { kind: "results", results: mentionResults };
 
   const commandMenuState: CommandMenuState = commandLoading
     ? { kind: "loading" }
@@ -1874,9 +2186,6 @@ export function PromptBoxInternal({
       ? { kind: "error" }
       : { kind: "results", suggestions: orderedCommandSuggestions };
 
-  // Loaded-empty suppression (§6): a command trigger with zero loaded results
-  // (not loading, not error) is literal text — never open the menu. Mention
-  // triggers always open (they have a hint / "no matches" state).
   const isCommandTriggerLiteral =
     activeTriggerKind === "command" &&
     !commandLoading &&
@@ -1887,6 +2196,7 @@ export function PromptBoxInternal({
     activeTrigger.char !== DEFAULT_PLUGIN_MENTION_TRIGGER &&
     activeMentionQuery.length === 0;
   const showTypeaheadMenu =
+    !showVoiceActionGroup &&
     activeTrigger !== null &&
     !isCommandTriggerLiteral &&
     !isBareNonDefaultMentionTrigger;
@@ -1896,15 +2206,37 @@ export function PromptBoxInternal({
       ? { trigger: "command", state: commandMenuState }
       : { trigger: "mention", state: mentionMenuState };
 
-  useEffect(() => {
-    if (activeSuggestions.length === 0) {
-      setSelectedIndex(0);
+  useLayoutEffect(() => {
+    if (reportQueuedEditorTypeaheadLayout === null) return;
+    const menu = typeaheadMenuRef.current;
+    if (!showTypeaheadMenu || menu === null) {
+      reportQueuedEditorTypeaheadLayout({ height: 0, isOpen: false });
       return;
     }
-    if (selectedIndex >= activeSuggestions.length) {
-      setSelectedIndex(0);
+
+    const reportOpenLayout = () => {
+      reportQueuedEditorTypeaheadLayout({
+        height: menu.getBoundingClientRect().height,
+        isOpen: true,
+      });
+    };
+    reportOpenLayout();
+    const resizeObserver =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(reportOpenLayout);
+    resizeObserver?.observe(menu);
+    return () => {
+      resizeObserver?.disconnect();
+      reportQueuedEditorTypeaheadLayout({ height: 0, isOpen: false });
+    };
+  }, [reportQueuedEditorTypeaheadLayout, showTypeaheadMenu]);
+
+  useEffect(() => {
+    if (selectedSuggestionKey !== null && selectedSuggestionIndex === -1) {
+      setSelectedSuggestionKey(null);
     }
-  }, [activeSuggestions.length, selectedIndex]);
+  }, [selectedSuggestionIndex, selectedSuggestionKey]);
 
   useEffect(() => {
     if (
@@ -1926,14 +2258,10 @@ export function PromptBoxInternal({
     selectedIndex,
   ]);
 
-  // After applying any suggestion the editor content changed outside React's
-  // controlled flow; emit the controlled change, then re-focus, re-sync the
-  // trigger state, and reveal the caret on the next frame. Shared by the
-  // mention and command apply paths.
   const finishApply = useCallback(
     (appliedEditor: Editor) => {
       const nextValue = promptEditorValueFromDoc(appliedEditor.state.doc);
-      editorValueKeyRef.current = promptEditorValueKey(nextValue);
+      lastSyncedEditorValueRef.current = nextValue;
       onChangeRef.current(nextValue.text, nextValue.mentions);
 
       requestAnimationFrame(() => {
@@ -1951,116 +2279,141 @@ export function PromptBoxInternal({
     [scheduleRevealEditorSelection, syncTriggerState],
   );
 
+  const insertPromptMentionPill = useCallback(
+    ({
+      editor: targetEditor,
+      range,
+      resource,
+      serializedText,
+      trailingText,
+      dismissedTrigger,
+      clearQuery,
+    }: {
+      editor: Editor;
+      range: { from: number; to: number };
+      resource: PromptMentionResource;
+      serializedText: string;
+      trailingText: string;
+      dismissedTrigger: DismissedTriggerRange | null;
+      clearQuery: () => void;
+    }) => {
+      triggerKeyRef.current = "";
+      dismissedTriggerRef.current = dismissedTrigger;
+      isRestoringAppliedMentionRef.current = true;
+      setActiveTrigger(null);
+      setSelectedSuggestionKey(null);
+      clearQuery();
+
+      try {
+        skipEditorChangeRef.current = true;
+        targetEditor
+          .chain()
+          .focus()
+          .deleteRange(range)
+          .insertContent([
+            {
+              type: "mention",
+              attrs: {
+                resource,
+                serializedText,
+              },
+            },
+            ...(trailingText ? [{ type: "text", text: trailingText }] : []),
+          ])
+          .run();
+      } finally {
+        skipEditorChangeRef.current = false;
+      }
+      finishApply(targetEditor);
+    },
+    [finishApply],
+  );
+
+  useEffect(() => {
+    const element = formRef.current;
+    if (!element || !editor) return;
+    return registerThreadMentionDropTarget(element, {
+      accepts: () => editor.isEditable && !editor.isDestroyed,
+      insert: (thread, x, y) => {
+        const position =
+          editor.view.posAtCoords({ left: x, top: y })?.pos ??
+          editor.state.selection.to;
+        insertPromptMentionPill({
+          editor,
+          range: { from: position, to: position },
+          resource: {
+            kind: "thread",
+            threadId: thread.threadId,
+            label: thread.label,
+          },
+          serializedText: `@thread:${thread.threadId}`,
+          trailingText: mentionPillTrailingText(editor.state.doc, position),
+          dismissedTrigger: null,
+          clearQuery: () => onMentionQueryChange(null, null),
+        });
+      },
+    });
+  }, [editor, insertPromptMentionPill, onMentionQueryChange]);
+
   const applyMentionSuggestion = useCallback(
     (item: PromptMentionSuggestion) => {
       const currentEditor = editorRef.current;
       if (!currentEditor || activeTrigger?.kind !== "mention") return;
 
       const replacement = item.replacement.trim();
-      const serializedText = replacement.startsWith(activeTrigger.char)
-        ? replacement
-        : `${activeTrigger.char}${replacement}`;
-      const resource = promptMentionResourceFromSuggestion(item);
-      const trailingText = hasWhitespaceAfterPosition(
-        currentEditor.state.doc,
-        activeTrigger.to,
-      )
-        ? ""
-        : " ";
-      triggerKeyRef.current = "";
-      // Mention dismissed-range basis is node width: trigger char + the 1-wide
-      // pill atom in the post-replacement doc (`from` → `from + 2`). Do not
-      // change — pill re-trigger suppression depends on it.
-      dismissedTriggerRef.current = {
-        start: activeTrigger.from,
-        end: activeTrigger.from + 2,
-        hasLeftRange: false,
-      };
-      isRestoringAppliedMentionRef.current = true;
-      setActiveTrigger(null);
-      setSelectedIndex(0);
-      onMentionQueryChange(null, null);
-
-      try {
-        skipEditorChangeRef.current = true;
-        currentEditor
-          .chain()
-          .focus()
-          .deleteRange({ from: activeTrigger.from, to: activeTrigger.to })
-          .insertContent([
-            {
-              type: "mention",
-              attrs: {
-                resource,
-                serializedText,
-              },
-            },
-            ...(trailingText ? [{ type: "text", text: trailingText }] : []),
-          ])
-          .run();
-      } finally {
-        skipEditorChangeRef.current = false;
-      }
-      finishApply(currentEditor);
+      insertPromptMentionPill({
+        editor: currentEditor,
+        range: { from: activeTrigger.from, to: activeTrigger.to },
+        resource: promptMentionResourceFromSuggestion(item),
+        serializedText: replacement.startsWith(activeTrigger.char)
+          ? replacement
+          : `${activeTrigger.char}${replacement}`,
+        trailingText: mentionPillTrailingText(
+          currentEditor.state.doc,
+          activeTrigger.to,
+        ),
+        dismissedTrigger: {
+          start: activeTrigger.from,
+          end: activeTrigger.from + 2,
+          hasLeftRange: false,
+        },
+        clearQuery: () => onMentionQueryChange(null, null),
+      });
     },
-    [activeTrigger, finishApply, onMentionQueryChange],
+    [activeTrigger, insertPromptMentionPill, onMentionQueryChange],
   );
 
   const applyCommandSuggestion = useCallback(
     (item: ProviderCommandSuggestion) => {
       const currentEditor = editorRef.current;
       if (!currentEditor || activeTrigger === null) return;
-      if (activeTrigger.char !== "/") return;
+      if (activeTrigger.kind !== "command") return;
 
-      const serializedText = `${activeTrigger.char}${item.name}`;
-      const resource = promptCommandResourceFromSuggestion({
-        suggestion: item,
-        trigger: activeTrigger.char,
-      });
-      const trailingText = hasWhitespaceAfterPosition(
+      const trailingText = mentionPillTrailingText(
         currentEditor.state.doc,
         activeTrigger.to,
-      )
-        ? ""
-        : " ";
-      triggerKeyRef.current = "";
-      // Argument hints render as placeholder decorations, not editor text.
-      dismissedTriggerRef.current = {
-        start: activeTrigger.from,
-        end: commandPillDismissedRangeEnd({
-          triggerPosition: activeTrigger.from,
-          trailingText,
+      );
+      insertPromptMentionPill({
+        editor: currentEditor,
+        range: { from: activeTrigger.from, to: activeTrigger.to },
+        resource: promptCommandResourceFromSuggestion({
+          suggestion: item,
+          trigger: activeTrigger.char,
         }),
-        hasLeftRange: false,
-      };
-      isRestoringAppliedMentionRef.current = true;
-      setActiveTrigger(null);
-      setSelectedIndex(0);
-      onCommandQueryChange(null);
-
-      try {
-        skipEditorChangeRef.current = true;
-        currentEditor
-          .chain()
-          .focus()
-          .deleteRange({ from: activeTrigger.from, to: activeTrigger.to })
-          .insertContent([
-            {
-              type: "mention",
-              attrs: {
-                resource,
-                serializedText,
-              },
-            },
-            ...(trailingText ? [{ type: "text", text: trailingText }] : []),
-          ])
-          .run();
-      } finally {
-        skipEditorChangeRef.current = false;
-      }
-      finishApply(currentEditor);
+        serializedText: `${activeTrigger.char}${item.name}`,
+        trailingText,
+        dismissedTrigger: {
+          start: activeTrigger.from,
+          end: commandPillDismissedRangeEnd({
+            triggerPosition: activeTrigger.from,
+            trailingText,
+          }),
+          hasLeftRange: false,
+        },
+        clearQuery: () => onCommandQueryChange(null, null),
+      });
     },
-    [activeTrigger, finishApply, onCommandQueryChange],
+    [activeTrigger, insertPromptMentionPill, onCommandQueryChange],
   );
 
   const applyTrigger = useCallback(
@@ -2073,6 +2426,20 @@ export function PromptBoxInternal({
     },
     [applyCommandSuggestion, applyMentionSuggestion],
   );
+
+  const dismissActiveTrigger = useCallback(() => {
+    triggerKeyRef.current = "";
+    if (activeTrigger) {
+      dismissedTriggerRef.current = {
+        start: activeTrigger.from,
+        end: activeTrigger.to,
+        hasLeftRange: false,
+      };
+    }
+    setActiveTrigger(null);
+    onMentionQueryChange(null, null);
+    onCommandQueryChange(null, null);
+  }, [activeTrigger, onCommandQueryChange, onMentionQueryChange]);
 
   const focusEnd = useCallback(() => {
     if (isPointerCoarse) {
@@ -2201,45 +2568,24 @@ export function PromptBoxInternal({
       }
 
       if (commandAction) {
-        triggerKeyRef.current = "";
-        dismissedTriggerRef.current = null;
-        isRestoringAppliedMentionRef.current = true;
-        setActiveTrigger(null);
-        setSelectedIndex(0);
-        onCommandQueryChange(null);
-
-        try {
-          skipEditorChangeRef.current = true;
-          currentEditor
-            .chain()
-            .focus()
-            .deleteRange({ from: insertionRange.from, to: insertionRange.to })
-            .insertContent([
-              {
-                type: "mention",
-                attrs: {
-                  resource: promptCommandResourceFromSuggestion({
-                    suggestion: commandAction.suggestion,
-                    trigger: commandAction.trigger,
-                  }),
-                  serializedText: commandAction.serializedText,
-                },
-              },
-              ...(commandAction.trailingText
-                ? [{ type: "text", text: commandAction.trailingText }]
-                : []),
-            ])
-            .run();
-        } finally {
-          skipEditorChangeRef.current = false;
-        }
-        finishApply(currentEditor);
+        insertPromptMentionPill({
+          editor: currentEditor,
+          range: { from: insertionRange.from, to: insertionRange.to },
+          resource: promptCommandResourceFromSuggestion({
+            suggestion: commandAction.suggestion,
+            trigger: commandAction.trigger,
+          }),
+          serializedText: commandAction.serializedText,
+          trailingText: commandAction.trailingText,
+          dismissedTrigger: null,
+          clearQuery: () => onCommandQueryChange(null, null),
+        });
         return;
       }
 
       triggerKeyRef.current = "";
       dismissedTriggerRef.current = null;
-      setSelectedIndex(0);
+      setSelectedSuggestionKey(null);
       currentEditor
         .chain()
         .focus()
@@ -2251,6 +2597,7 @@ export function PromptBoxInternal({
     [
       finishApply,
       focusAfterPromptAction,
+      insertPromptMentionPill,
       onCommandQueryChange,
       promptActions,
       triggers,
@@ -2277,28 +2624,67 @@ export function PromptBoxInternal({
       focusEnd,
       insertTextAtCursor,
       getTextBeforeCursor,
+      playVoiceCompletionTransition,
     }),
-    [capturePromptBoxHeight, focusEnd, insertTextAtCursor, getTextBeforeCursor],
+    [
+      capturePromptBoxHeight,
+      focusEnd,
+      getTextBeforeCursor,
+      insertTextAtCursor,
+      playVoiceCompletionTransition,
+    ],
   );
 
   const canSubmit =
-    hasSubmittableInput && !isSubmitting && !submitDisabled && !isVoiceBusy;
-  const canModifierSubmit =
-    onModifierSubmit !== undefined &&
+    hasSubmittableInput &&
+    !isAttaching &&
     !isSubmitting &&
     !submitDisabled &&
-    !isVoiceBusy;
-  const showStop = Boolean(isRunning && onStop && !canSubmit && !isVoiceBusy);
+    !showVoiceActionGroup;
+  const canModifierSubmit =
+    onModifierSubmit !== undefined &&
+    !isAttaching &&
+    !isSubmitting &&
+    !submitDisabled &&
+    !showVoiceActionGroup;
+  const showStop = Boolean(
+    isRunning && onStop && !canSubmit && !isAttaching && !showVoiceActionGroup,
+  );
   const canStartVoiceInput =
     voice !== undefined && voice.isSupported && !isSubmitting;
   const showVoiceAsPrimaryAction =
-    isPointerCoarse && !hasSubmittableInput && canStartVoiceInput;
+    isPointerCoarse &&
+    !isAttaching &&
+    !hasSubmittableInput &&
+    canStartVoiceInput;
+  const showCompactVoiceAction =
+    showCompactLayout &&
+    canStartVoiceInput &&
+    (!showVoiceAsPrimaryAction || showStop);
+  const stopGestureButtonRef = useRef<HTMLButtonElement | null>(null);
+  const handleStopPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>) => {
+      if (event.button !== 0) return;
+      stopGestureButtonRef.current = event.currentTarget;
+    },
+    [],
+  );
+  const handleStopClick = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>) => {
+      const gestureButton = stopGestureButtonRef.current;
+      stopGestureButtonRef.current = null;
+      if (event.detail > 0 && gestureButton !== event.currentTarget) return;
+      onStop?.();
+    },
+    [onStop],
+  );
+  const voiceGestureButtonRef = useRef<HTMLButtonElement | null>(null);
   const handleVoicePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
-      if (!isPointerCoarse || event.button !== 0) return;
+      if (event.button !== 0) return;
+      voiceGestureButtonRef.current = event.currentTarget;
+      if (!isPointerCoarse) return;
 
-      // Keep mobile voice activation from focusing the button and expanding
-      // the follow-up composer before click can start recording.
       event.preventDefault();
     },
     [isPointerCoarse],
@@ -2312,9 +2698,29 @@ export function PromptBoxInternal({
     }
     void voice?.start();
   }, [isPointerCoarse, voice]);
-  const effectiveSubmitTitle = isZenMode
-    ? submitTitle.replace(/^Submit\s+/, "")
-    : submitTitle;
+  const handleVoiceClick = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>) => {
+      const gestureButton = voiceGestureButtonRef.current;
+      voiceGestureButtonRef.current = null;
+      if (event.detail > 0 && gestureButton !== event.currentTarget) return;
+      startVoiceInput();
+    },
+    [startVoiceInput],
+  );
+  const cancelVoiceInput = useCallback(() => {
+    if (voiceActionRevealFrameRef.current !== null) {
+      window.cancelAnimationFrame(voiceActionRevealFrameRef.current);
+      voiceActionRevealFrameRef.current = null;
+    }
+    setVoiceActionTransition("exiting");
+    voice?.cancel();
+  }, [voice]);
+  const attachmentUploadTitle = "Uploading attachments...";
+  const effectiveSubmitTitle = isAttaching
+    ? attachmentUploadTitle
+    : !canSubmit && submitDisabledReason
+      ? submitDisabledReason
+      : submitTitle;
 
   const emitAttachmentFiles = useCallback(
     (files: File[]) => {
@@ -2324,53 +2730,52 @@ export function PromptBoxInternal({
     [onAttachFiles],
   );
 
-  const resetZenModeAfterSubmit = useCallback(() => {
-    if (!resetZenModeOnSubmit || !isZenMode) return;
-    if (resolvedZenModeStorageKey) {
-      setIsZenMode(RESET);
-      return;
-    }
-    setIsZenMode(false);
-  }, [
-    isZenMode,
-    resetZenModeOnSubmit,
-    resolvedZenModeStorageKey,
-    setIsZenMode,
-  ]);
-
   const submitPrompt = useCallback(() => {
+    const shouldBlurAfterSubmit = blurAfterPointerSubmitRef.current;
+    blurAfterPointerSubmitRef.current = false;
     if (!canSubmit) return;
     onSubmit();
-    resetZenModeAfterSubmit();
-  }, [canSubmit, onSubmit, resetZenModeAfterSubmit]);
+    if (shouldBlurAfterSubmit) {
+      blurPromptEditor(editorRef.current);
+    }
+  }, [canSubmit, onSubmit]);
+
+  const handleSubmitClick = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>) => {
+      blurAfterPointerSubmitRef.current =
+        blurOnPointerSubmit && event.detail > 0;
+    },
+    [blurOnPointerSubmit],
+  );
+
+  const handleTouchSubmit = useCallback(() => {
+    blurAfterPointerSubmitRef.current = blurOnPointerSubmit;
+    submitPrompt();
+  }, [blurOnPointerSubmit, submitPrompt]);
 
   const handleSubmitPointerDown = useCallback(
     (event: ReactPointerEvent<HTMLButtonElement>) => {
       if (event.button !== 0) return;
+      if (isPointerCoarse) {
+        event.preventDefault();
+        return;
+      }
       const currentEditor = editorRef.current;
+      const editorElement = currentEditor?.view.dom;
+      const activeElement = editorElement?.ownerDocument.activeElement;
       if (
         !currentEditor ||
         currentEditor.isDestroyed ||
-        !currentEditor.isFocused
+        !editorElement?.contains(activeElement ?? null)
       ) {
         return;
       }
 
-      // Focus transfer happens before click. On iOS, moving focus from the
-      // editor to this button begins keyboard dismissal and resizes the app
-      // shell before the form can submit. Keep the editor focused; the click
-      // still owns the commit, while genuine outside focus dismisses normally.
       event.preventDefault();
     },
-    [],
+    [isPointerCoarse],
   );
 
-  // A no-argument built-in command (currently only `/compact`) is a complete
-  // action the moment it is selected, so applying it with Enter should also
-  // submit instead of leaving the pill parked for a second Enter. The submit is
-  // deferred to this effect — keyed on the flag — so `onSubmit` runs after the
-  // applied command mention has propagated into the parent draft (applying the
-  // pill updates the draft on the next render, not synchronously).
   const [pendingCommandSubmit, setPendingCommandSubmit] = useState(false);
   useEffect(() => {
     if (!pendingCommandSubmit) return;
@@ -2381,8 +2786,7 @@ export function PromptBoxInternal({
   const submitModifierPrompt = useCallback(() => {
     if (!canModifierSubmit || !onModifierSubmit) return;
     onModifierSubmit();
-    resetZenModeAfterSubmit();
-  }, [canModifierSubmit, onModifierSubmit, resetZenModeAfterSubmit]);
+  }, [canModifierSubmit, onModifierSubmit]);
 
   const applyHistoryDraft = useCallback(
     (draft: PromptDraftState) => {
@@ -2405,45 +2809,12 @@ export function PromptBoxInternal({
     [history, scheduleRevealEditorSelection, syncTriggerState],
   );
 
-  const focusEditorAfterSizeChange = useCallback(() => {
-    // Size changes on mobile web are presentation-only. Keeping focus where it
-    // is prevents the soft keyboard from covering the thread after a tap.
-    if (isPointerCoarse) return;
-    requestAnimationFrame(() => {
-      const currentEditor = editorRef.current;
-      if (!currentEditor || currentEditor.isDestroyed) return;
-
-      currentEditor.commands.focus();
-      scheduleRevealEditorSelection();
-    });
-  }, [isPointerCoarse, scheduleRevealEditorSelection]);
-
-  const exitZenMode = useCallback(() => {
+  const collapsePromptBox = useCallback(() => {
+    if (!onCollapse) return;
     capturePromptBoxHeight();
-    if (!isZenMode) return;
-    setIsZenMode(false);
-    focusEditorAfterSizeChange();
-  }, [
-    capturePromptBoxHeight,
-    focusEditorAfterSizeChange,
-    isZenMode,
-    setIsZenMode,
-  ]);
-
-  const enterZenMode = useCallback(() => {
-    capturePromptBoxHeight();
-    // Mobile follow-up composers expand by focus, not a manual size control.
-    if (compact) return;
-    if (isZenMode) return;
-    setIsZenMode(true);
-    focusEditorAfterSizeChange();
-  }, [
-    capturePromptBoxHeight,
-    focusEditorAfterSizeChange,
-    isZenMode,
-    compact,
-    setIsZenMode,
-  ]);
+    blurPromptEditor(editorRef.current);
+    onCollapse();
+  }, [capturePromptBoxHeight, onCollapse]);
 
   const handleAttachmentInputChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
@@ -2475,7 +2846,19 @@ export function PromptBoxInternal({
   );
 
   const handleEditorKeyDown = useCallback(
-    (event: KeyboardEvent): boolean => {
+    (event: KeyboardEvent, isOriginalIPadHardwareEnter = false): boolean => {
+      if (
+        event.isComposing ||
+        event.keyCode === 229 ||
+        postCompositionKeyDownEvents.has(event)
+      ) {
+        return false;
+      }
+      if (dispatchAppCommandKey(event)) {
+        return true;
+      }
+      const canSubmitWithEnterKey =
+        !isPointerCoarse || isOriginalIPadHardwareEnter;
       const currentEditor = editorRef.current;
       const selection = currentEditor?.state.selection;
       const hasCollapsedSelection = Boolean(selection?.empty);
@@ -2523,7 +2906,11 @@ export function PromptBoxInternal({
             }
             return true;
           }
-          setSelectedIndex((prev) => (prev + 1) % activeSuggestions.length);
+          const nextIndex = (selectedIndex + 1) % activeSuggestions.length;
+          const nextSuggestion = activeSuggestions[nextIndex];
+          if (nextSuggestion) {
+            setSelectedSuggestionKey(typeaheadSuggestionKey(nextSuggestion));
+          }
           return true;
         }
         if (
@@ -2532,10 +2919,13 @@ export function PromptBoxInternal({
           activeSuggestions.length > 0
         ) {
           event.preventDefault();
-          setSelectedIndex(
-            (prev) =>
-              (prev + activeSuggestions.length - 1) % activeSuggestions.length,
-          );
+          const nextIndex =
+            (selectedIndex + activeSuggestions.length - 1) %
+            activeSuggestions.length;
+          const nextSuggestion = activeSuggestions[nextIndex];
+          if (nextSuggestion) {
+            setSelectedSuggestionKey(typeaheadSuggestionKey(nextSuggestion));
+          }
           return true;
         }
         if (
@@ -2547,9 +2937,6 @@ export function PromptBoxInternal({
             activeSuggestions[selectedIndex] ?? activeSuggestions[0];
           if (selected) {
             applyTrigger(selected);
-            // Built-in commands (e.g. `/compact`) take no arguments, so picking
-            // one with Enter both inserts the pill and submits. Tab still only
-            // inserts, and mention suggestions are unaffected.
             if (
               event.key === "Enter" &&
               selected.kind === "command" &&
@@ -2562,21 +2949,18 @@ export function PromptBoxInternal({
         }
         if (event.key === "Escape") {
           event.preventDefault();
-          triggerKeyRef.current = "";
-          if (activeTrigger) {
-            // Escape dismisses the typed token span for both kinds — re-trigger
-            // stays suppressed while the caret remains inside `[from, to]`.
-            dismissedTriggerRef.current = {
-              start: activeTrigger.from,
-              end: activeTrigger.to,
-              hasLeftRange: false,
-            };
-          }
-          setActiveTrigger(null);
-          onMentionQueryChange(null, null);
-          onCommandQueryChange(null);
+          dismissActiveTrigger();
           return true;
         }
+      }
+
+      if (event.key === "Escape") {
+        if (onEscape) {
+          onEscape();
+          return true;
+        }
+        blurPromptEditor(currentEditor);
+        return true;
       }
 
       if (history) {
@@ -2590,6 +2974,7 @@ export function PromptBoxInternal({
             activeHistoryIndex === null
               ? 0
               : Math.min(activeHistoryIndex + 1, history.entries.length - 1);
+          hasActiveHistorySessionRef.current = true;
           if (activeHistoryIndex === null) {
             setTemporaryHistoryDraft(history.currentDraft);
           }
@@ -2623,13 +3008,7 @@ export function PromptBoxInternal({
         }
       }
 
-      const isModifierSubmitKey =
-        event.key === "Enter" &&
-        event.metaKey &&
-        !event.shiftKey &&
-        !event.altKey &&
-        !event.ctrlKey;
-      if (isModifierSubmitKey && onModifierSubmit) {
+      if (isModifierSubmitKeyEvent(event) && onModifierSubmit) {
         event.preventDefault();
         submitModifierPrompt();
         return true;
@@ -2665,7 +3044,7 @@ export function PromptBoxInternal({
         !event.metaKey &&
         !event.altKey &&
         !event.ctrlKey &&
-        (event.shiftKey || isZenMode || !canSubmitWithEnterKey);
+        (event.shiftKey || !canSubmitWithEnterKey);
       if (isPromptNewlineKey && currentEditor && exitHeading(currentEditor)) {
         event.preventDefault();
         return true;
@@ -2680,7 +3059,7 @@ export function PromptBoxInternal({
         return true;
       }
 
-      if (isZenMode || !canSubmitWithEnterKey) return false;
+      if (!canSubmitWithEnterKey) return false;
       const isSubmitKey = event.key === "Enter" && !event.shiftKey;
 
       if (!isSubmitKey) return false;
@@ -2691,21 +3070,21 @@ export function PromptBoxInternal({
     [
       activeHistoryIndex,
       activeSuggestions,
-      activeTrigger,
       activeTriggerKind,
       applyHistoryDraft,
       applyTrigger,
       canLoadMoreCommands,
-      canSubmitWithEnterKey,
       commandError,
       commandHasMore,
       commandIsLoadingMore,
+      dispatchAppCommandKey,
+      dismissActiveTrigger,
       history,
-      isZenMode,
+      isPointerCoarse,
       loadMoreCommands,
-      onCommandQueryChange,
-      onMentionQueryChange,
+      onEscape,
       onModifierSubmit,
+      postCompositionKeyDownEvents,
       resetHistorySession,
       selectedIndex,
       setPendingCommandSubmit,
@@ -2716,32 +3095,27 @@ export function PromptBoxInternal({
     ],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     handleEditorKeyDownRef.current = handleEditorKeyDown;
   }, [handleEditorKeyDown]);
 
-  // Capture phase + stopPropagation so Escape cancels the recording and wins
-  // over the composer's own Escape-to-dismiss (which would otherwise hide the
-  // whole box), instead of leaking to the collapsed editor.
   useEffect(() => {
     if (!showVoiceActionGroup || !voice) return;
-    const cancelVoice = voice.cancel;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      cancelVoice();
+      cancelVoiceInput();
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [showVoiceActionGroup, voice]);
+  }, [cancelVoiceInput, showVoiceActionGroup, voice]);
 
   return (
     <form
       ref={formRef}
       data-promptbox=""
       data-promptbox-compact={showCompactLayout ? "" : undefined}
-      data-promptbox-zen={showZenLayout ? "" : undefined}
       data-promptbox-voice-active={showVoiceActionGroup ? "" : undefined}
       onSubmit={handleSubmit}
       onMouseDown={handlePromptBoxMouseDown}
@@ -2758,15 +3132,7 @@ export function PromptBoxInternal({
       }}
       className={cn(
         "group/promptbox relative w-full rounded-xl border border-border bg-background shadow-lift",
-        "transition-[border-radius] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
-        showVoiceActionGroup && "rounded-3xl",
         showCompactLayout && "overflow-hidden",
-        // Zen toggles only the *height* of the box; the inset padding stays
-        // identical so the placeholder/text doesn't jump when toggling.
-        // `flex flex-col` lets the editor's `flex-1` fill the dvh height.
-        showZenLayout && "flex flex-col",
-        showZenLayout && ZEN_MODE_HEIGHT_CLASS[zenModeLayout],
-        className,
       )}
     >
       <input
@@ -2776,37 +3142,52 @@ export function PromptBoxInternal({
         className="hidden"
         onChange={handleAttachmentInputChange}
       />
+      {modeHeader ? (
+        <div
+          inert={showVoiceActionGroup ? true : undefined}
+          className="px-3 pt-1.5"
+        >
+          {modeHeader}
+        </div>
+      ) : null}
       <div
         data-promptbox-layout=""
-        className={cn(COLLAPSING_GRID_CLASS, showZenLayout && "min-h-0 flex-1")}
-        style={{ gridTemplateRows: showVoiceActionGroup ? "0fr" : "1fr" }}
+        className={cn(COLLAPSING_GRID_CLASS, showCompactLayout && "relative")}
+        style={{ gridTemplateRows: "1fr" }}
       >
         <div
           data-promptbox-main=""
           className={cn(
             "min-h-0 overflow-hidden transition-opacity duration-[180ms] motion-reduce:transition-none",
-            isZenMode && "flex flex-col",
-            showCompactLayout && "relative h-12",
-            showVoiceActionGroup && "pointer-events-none opacity-0",
+            showCompactLayout && "relative flex h-12 items-center",
+            showVoiceActionGroup && "pointer-events-none",
           )}
         >
           {header && !showCompactLayout ? (
-            // Left padding matches the editor's so the header content aligns
-            // with the placeholder column in both normal and zen modes (editor
-            // shifts from px-4 to px-6 when entering zen). Right padding leaves
-            // room for the zen-mode toggle button in the top-right corner. Zen
-            // mode also gets more top room since the card fills the viewport.
             <div
               data-promptbox-expanded-only=""
-              className={cn("pl-4 pr-14 pt-3", compact && "pr-14")}
+              inert={showVoiceActionGroup ? true : undefined}
+              className="pl-4 pr-14 pt-3"
             >
               {header}
             </div>
           ) : null}
+          {showCompactLayout ? (
+            <AttachmentPreview
+              compact
+              attachments={attachments}
+              attachmentProjectId={attachmentProjectId}
+              expandedImageIndex={expandedImageIndex}
+              onExpandedImageIndexChange={setExpandedImageIndex}
+              onRemoveAttachment={onRemoveAttachment}
+            />
+          ) : null}
           <div
+            data-promptbox-input-region=""
             className={cn(
               "relative",
-              isZenMode && "min-h-0 flex flex-1 flex-col",
+              showCompactLayout && "min-w-0 flex-1",
+              showCompactVoiceAction && "pr-9",
             )}
           >
             {!showCompactLayout ? (
@@ -2814,14 +3195,19 @@ export function PromptBoxInternal({
                 <div data-promptbox-expanded-only="">
                   <AppCommandShortcutHint
                     shortcut={focusComposerShortcut}
-                    className="absolute right-10 top-2 z-20 group-focus-within/promptbox:hidden"
+                    className={cn(
+                      "absolute top-2 z-20 group-focus-within/promptbox:hidden",
+                      onCollapse ? "right-10" : "right-2",
+                    )}
                   />
                 </div>
-                <div
-                  data-promptbox-expanded-only=""
-                  className="absolute right-2 top-2 z-20 flex items-center gap-0.5"
-                >
-                  {isZenMode ? (
+                {onCollapse ? (
+                  <div
+                    data-promptbox-expanded-only=""
+                    data-promptbox-standard-actions=""
+                    inert={showVoiceActionGroup ? true : undefined}
+                    className="absolute right-[13px] top-2 z-20 flex items-center"
+                  >
                     <Button
                       type="button"
                       size="icon"
@@ -2829,133 +3215,47 @@ export function PromptBoxInternal({
                       onMouseDown={(event) => {
                         event.preventDefault();
                       }}
-                      onClick={exitZenMode}
-                      aria-label="Make prompt box smaller"
+                      onClick={collapsePromptBox}
+                      aria-label="Collapse prompt box"
                       className={cn(
-                        "text-subtle-foreground hover:text-muted-foreground",
+                        CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS,
                         COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS,
+                        PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS,
                       )}
                     >
-                      <Icon name="Minimize2" className="size-3" />
+                      <Icon name="ChevronDown" className="size-3.5" />
                     </Button>
-                  ) : null}
-                  {!isZenMode && !compact ? (
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      onMouseDown={(event) => {
-                        event.preventDefault();
-                      }}
-                      onClick={enterZenMode}
-                      aria-label="Make prompt box larger"
-                      className={cn(
-                        "text-subtle-foreground hover:text-muted-foreground",
-                        COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS,
-                      )}
-                    >
-                      <Icon name="Maximize2" className="size-3" />
-                    </Button>
-                  ) : null}
-                </div>
+                  </div>
+                ) : null}
               </>
             ) : null}
-            <div
-              ref={editorScrollContainerRef}
-              data-promptbox-editor-scroll=""
-              aria-busy={composerInputLocked || undefined}
-              className={cn(
-                "w-full overflow-y-auto bg-transparent px-4 pb-1 pr-14 pt-3 outline-none",
-                COARSE_POINTER_TEXT_BASE_CLASS,
-                // Keep line-height after the text-size class. tailwind-merge treats
-                // text size utilities as owning line-height and would otherwise
-                // drop this, making composer rows tighter than timeline messages.
-                "leading-relaxed",
-                // Zen mode only adds the flex-fill behavior so the editor
-                // stretches to the dvh-sized form. Inset padding (px / pt / pb)
-                // is identical between modes — toggling shouldn't shift the
-                // placeholder position.
-                isZenMode && "min-h-0 flex-1",
-                compact && !isZenMode && "pr-14",
-                showCompactLayout && "h-12 overflow-hidden pb-0 pr-14 pt-0",
-              )}
-              style={{
-                minHeight: isZenMode
-                  ? "0px"
-                  : showCompactLayout
-                    ? "48px"
-                    : `${minHeight}px`,
-                height: isZenMode
-                  ? "100%"
-                  : showCompactLayout
-                    ? "48px"
-                    : undefined,
-                maxHeight: isZenMode
-                  ? "none"
-                  : showCompactLayout
-                    ? "48px"
-                    : PROMPTBOX_MAX_HEIGHT_BY_LAYOUT[zenModeLayout],
-              }}
-            >
-              <PromptMentionLinkContext.Provider
-                value={mentionResolveLink ?? null}
-              >
-                <EditorContent
-                  editor={editor}
-                  data-promptbox-editor-content=""
-                  data-promptbox-compact-content={
-                    showCompactLayout ? "" : undefined
-                  }
-                  className={cn(
-                    "h-full min-h-full",
-                    showCompactLayout && "flex items-center",
-                    "[&_.ProseMirror]:min-h-full [&_.ProseMirror]:leading-[1.7] [&_.ProseMirror]:outline-none",
-                    "[&_.ProseMirror_p]:m-0",
-                    "[&_.ProseMirror_blockquote]:my-1 [&_.ProseMirror_blockquote]:border-l-2 [&_.ProseMirror_blockquote]:border-surface-selected-border [&_.ProseMirror_blockquote]:pl-3 [&_.ProseMirror_blockquote]:text-muted-foreground",
-                    // Markdown formatting styles (mirrors what the timeline renders).
-                    "[&_.ProseMirror_h1]:my-1 [&_.ProseMirror_h1]:text-lg [&_.ProseMirror_h1]:font-semibold",
-                    "[&_.ProseMirror_h2]:my-1 [&_.ProseMirror_h2]:text-base [&_.ProseMirror_h2]:font-semibold",
-                    "[&_.ProseMirror_h3]:my-1 [&_.ProseMirror_h3]:text-sm [&_.ProseMirror_h3]:font-semibold",
-                    "[&_.ProseMirror_h4]:my-1 [&_.ProseMirror_h4]:text-sm [&_.ProseMirror_h4]:font-semibold [&_.ProseMirror_h5]:font-semibold [&_.ProseMirror_h6]:font-semibold",
-                    "[&_.ProseMirror_ul]:my-1 [&_.ProseMirror_ul]:list-disc [&_.ProseMirror_ul]:pl-5",
-                    "[&_.ProseMirror_ol]:my-1 [&_.ProseMirror_ol]:list-decimal [&_.ProseMirror_ol]:pl-5",
-                    "[&_.ProseMirror_li]:my-0.5 [&_.ProseMirror_li>p]:m-0",
-                    "[&_.ProseMirror_code]:rounded [&_.ProseMirror_code]:bg-surface-selected [&_.ProseMirror_code]:px-1 [&_.ProseMirror_code]:py-0.5 [&_.ProseMirror_code]:font-mono [&_.ProseMirror_code]:text-[0.9em]",
-                    "[&_.ProseMirror_p.is-editor-empty:first-child::before]:pointer-events-none",
-                    "[&_.ProseMirror_p.is-editor-empty:first-child::before]:float-left",
-                    "[&_.ProseMirror_p.is-editor-empty:first-child::before]:h-0",
-                    "[&_.ProseMirror_p.is-editor-empty:first-child::before]:text-subtle-foreground",
-                    "[&_.ProseMirror_p.is-editor-empty:first-child::before]:font-light",
-                    "[&_.ProseMirror_p.is-editor-empty:first-child::before]:opacity-70",
-                  )}
-                />
-              </PromptMentionLinkContext.Provider>
-            </div>
+            <ComposerEditorSlot
+              editor={editor}
+              scrollContainerRef={editorScrollContainerRef}
+              inputLocked={composerInputLocked}
+              isCompactLayout={showCompactLayout}
+              minHeight={minHeight}
+              layout={editorLayout}
+              resolveMentionLink={mentionResolveLink}
+            />
           </div>
 
           {showTypeaheadMenu ? (
             <div
+              ref={typeaheadMenuRef}
+              data-promptbox-typeahead-menu=""
               className={cn(
-                // Zen mode: menu floats inside the form, anchored just above
-                // the action footer so it stays visible. The form's pb-3 +
-                // ~36px button row sets the bottom offset.
-                // Normal mode: menu floats outside the form (above or below).
-                // -left-px / -right-px aligns the menu with the form's outer
-                // edge (form has a 1px border; left-0/right-0 would otherwise
-                // sit inside it, leaving the banner above peeking out 1px on
-                // each side).
                 "absolute -left-px -right-px z-20",
-                isZenMode
-                  ? "bottom-14 px-3"
-                  : mentionMenuPlacement === "top"
-                    ? "bottom-full mb-2"
-                    : "top-full mt-2",
+                mentionMenuPlacement === "top"
+                  ? "bottom-full mb-2"
+                  : "top-full mt-2",
               )}
             >
               <MentionMenu
                 state={typeaheadMenuState}
                 selectedIndex={selectedIndex}
                 onApply={applyTrigger}
+                onDismiss={isPointerCoarse ? dismissActiveTrigger : undefined}
                 onCommandLoadMore={
                   canLoadMoreCommands ? loadMoreCommands : undefined
                 }
@@ -2965,7 +3265,10 @@ export function PromptBoxInternal({
 
           {!showCompactLayout ? (
             <>
-              <div data-promptbox-expanded-only="">
+              <div
+                data-promptbox-expanded-only=""
+                inert={showVoiceActionGroup ? true : undefined}
+              >
                 <AttachmentPreview
                   attachments={attachments}
                   attachmentProjectId={attachmentProjectId}
@@ -2987,17 +3290,45 @@ export function PromptBoxInternal({
             <div
               data-promptbox-action-row=""
               className={cn(
-                "flex shrink-0 flex-row items-center gap-3 pb-2 pl-3.5 pr-2 pt-1.5",
+                "relative flex shrink-0 select-none flex-row items-center gap-3 pb-2 pl-3.5 pr-2 pt-1.5",
                 showCompactLayout && "absolute inset-y-0 right-2 gap-0 p-0",
               )}
             >
+              {voice && isVoiceActionPresent ? (
+                <div
+                  data-promptbox-voice-controls=""
+                  data-voice-transition={voiceActionTransition}
+                  inert={isVoiceActionVisible ? undefined : true}
+                  aria-hidden={isVoiceActionVisible ? undefined : true}
+                  className={cn(
+                    "absolute inset-0 z-10 min-w-0 origin-center transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] will-change-[opacity,transform] motion-reduce:transition-none",
+                    isVoiceActionVisible
+                      ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
+                      : "pointer-events-none translate-y-1 scale-[0.985] opacity-0",
+                  )}
+                >
+                  <VoiceRecordingBar
+                    state={renderedVoiceActionState}
+                    stream={voice.stream}
+                    onConfirm={voice.stop}
+                    onCancel={cancelVoiceInput}
+                  />
+                </div>
+              ) : null}
               {!showCompactLayout ? (
                 <div
                   data-promptbox-expanded-only=""
-                  className="flex min-w-0 flex-1 flex-row items-center gap-1"
+                  data-promptbox-standard-actions=""
+                  className={cn(
+                    "flex min-w-0 flex-1 flex-row items-center gap-1 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
+                    showVoiceActionGroup
+                      ? "pointer-events-none translate-y-1 opacity-0"
+                      : "translate-y-0 opacity-100",
+                  )}
+                  inert={showVoiceActionGroup ? true : undefined}
                   aria-live="polite"
                 >
-                  <PromptBoxActionsMenu
+                  <ComposerPlusMenuSlot
                     actions={promptActions}
                     isAttaching={isAttaching}
                     onAttach={
@@ -3006,135 +3337,140 @@ export function PromptBoxInternal({
                         : undefined
                     }
                     onAction={applyPromptAction}
-                    pluginItems={
-                      suppressPluginComposerCustomizations
-                        ? []
-                        : pluginPlusMenuItems
+                    includePluginContributions={
+                      !suppressPluginComposerCustomizations
                     }
                   />
                   {footerStart}
                 </div>
               ) : null}
-              <div className="flex shrink-0 flex-row items-center gap-1">
-                {!showCompactLayout ? (
-                  <>
-                    {!suppressPluginComposerCustomizations ? (
-                      <PluginComposerActions />
-                    ) : null}
-                    {voice &&
-                    !showVoiceActionGroup &&
-                    !showVoiceAsPrimaryAction ? (
+              <div
+                data-promptbox-standard-actions=""
+                className={cn(
+                  "flex shrink-0 flex-row items-center gap-1 transition-[opacity,transform] duration-[180ms] ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none",
+                  showVoiceActionGroup
+                    ? "pointer-events-none translate-y-1 opacity-0"
+                    : "translate-y-0 opacity-100",
+                )}
+                inert={showVoiceActionGroup ? true : undefined}
+              >
+                <ComposerActionsSlot
+                  includePluginContributions={
+                    !showCompactLayout && !suppressPluginComposerCustomizations
+                  }
+                >
+                  {!showCompactLayout || showCompactVoiceAction ? (
+                    <>
+                      {voice &&
+                      !showVoiceActionGroup &&
+                      (!showVoiceAsPrimaryAction || showStop) ? (
+                        <Button
+                          data-promptbox-expanded-only={
+                            showCompactLayout ? undefined : ""
+                          }
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          aria-label={
+                            !voice.isSupported
+                              ? voiceUnsupportedMessage(
+                                  voice.unsupportedReason ?? null,
+                                )
+                              : "Start voice input"
+                          }
+                          disabled={!canStartVoiceInput}
+                          onPointerDown={handleVoicePointerDown}
+                          onClick={handleVoiceClick}
+                          className={
+                            showCompactLayout
+                              ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
+                              : COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS
+                          }
+                        >
+                          <Icon name="Mic" className="size-4" />
+                        </Button>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <div
+                    data-promptbox-submit-group=""
+                    className="flex shrink-0 flex-row items-center"
+                  >
+                    {showStop ? (
                       <Button
-                        data-promptbox-expanded-only=""
+                        data-promptbox-submit-action=""
                         type="button"
                         size="icon"
-                        variant="ghost"
-                        aria-label={
-                          !voice.isSupported
-                            ? "Voice input is not supported in this browser"
-                            : "Start voice input"
-                        }
-                        disabled={!canStartVoiceInput}
-                        onPointerDown={handleVoicePointerDown}
-                        onClick={startVoiceInput}
+                        variant="secondary"
+                        aria-label="Stop run"
+                        onPointerDown={handleStopPointerDown}
+                        onClick={handleStopClick}
                         className={
-                          COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS
+                          showCompactLayout
+                            ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
+                            : COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS
                         }
+                      >
+                        <Icon
+                          name="Square"
+                          className="size-3.5 fill-current [&_*]:stroke-0"
+                        />
+                      </Button>
+                    ) : showVoiceAsPrimaryAction ? (
+                      <Button
+                        data-promptbox-submit-action=""
+                        type="button"
+                        size={showCompactLayout ? "icon" : "sm"}
+                        variant="default"
+                        aria-label="Start voice input"
+                        onPointerDown={handleVoicePointerDown}
+                        onClick={handleVoiceClick}
+                        className={cn(
+                          showCompactLayout
+                            ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
+                            : [
+                                "ml-1",
+                                COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS,
+                              ],
+                          "transition-colors",
+                        )}
                       >
                         <Icon name="Mic" className="size-4" />
                       </Button>
-                    ) : null}
-                  </>
-                ) : null}
-                <div
-                  data-promptbox-submit-group=""
-                  className="flex shrink-0 flex-row items-center"
-                >
-                  {showStop ? (
-                    <Button
-                      data-promptbox-submit-action=""
-                      type="button"
-                      size="icon"
-                      variant="secondary"
-                      aria-label="Stop run"
-                      onClick={onStop}
-                      className={
-                        showCompactLayout
-                          ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
-                          : COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS
-                      }
-                    >
-                      <Icon
-                        name="Square"
-                        className="size-3.5 fill-current [&_*]:stroke-0"
+                    ) : (
+                      <PromptSubmitButton
+                        canSubmit={canSubmit}
+                        icon={submitIcon}
+                        label={submitLabel}
+                        className={cn(
+                          showCompactLayout
+                            ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
+                            : [
+                                "ml-1",
+                                COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS,
+                              ],
+                          "transition-colors",
+                        )}
+                        disabledReason={
+                          !canSubmit
+                            ? isAttaching
+                              ? attachmentUploadTitle
+                              : submitDisabledReason
+                            : undefined
+                        }
+                        isBusy={isSubmitting || isAttaching}
+                        isCompact={showCompactLayout}
+                        onPointerDown={handleSubmitPointerDown}
+                        onClick={handleSubmitClick}
+                        onTouchSubmit={handleTouchSubmit}
+                        title={effectiveSubmitTitle}
                       />
-                    </Button>
-                  ) : showVoiceAsPrimaryAction ? (
-                    <Button
-                      data-promptbox-submit-action=""
-                      type="button"
-                      size={showCompactLayout ? "icon" : "sm"}
-                      variant="default"
-                      aria-label="Start voice input"
-                      onPointerDown={handleVoicePointerDown}
-                      onClick={startVoiceInput}
-                      className={cn(
-                        showCompactLayout
-                          ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
-                          : ["ml-1", COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS],
-                        "transition-colors",
-                      )}
-                    >
-                      <Icon name="Mic" className="size-4" />
-                    </Button>
-                  ) : (
-                    <Button
-                      data-promptbox-submit-action=""
-                      type="submit"
-                      size={showCompactLayout ? "icon" : "sm"}
-                      variant="default"
-                      aria-label={effectiveSubmitTitle}
-                      disabled={!canSubmit}
-                      onPointerDown={handleSubmitPointerDown}
-                      className={cn(
-                        showCompactLayout
-                          ? COMPACT_PROMPT_ACTION_BUTTON_CLASS
-                          : ["ml-1", COARSE_POINTER_PROMPT_ACTION_BUTTON_CLASS],
-                        // Container-driven compact layouts change the button's
-                        // width, padding, and margin at the breakpoint. Keep
-                        // those geometry changes instantaneous so the action
-                        // stays pinned while the prompt height animates.
-                        "transition-colors",
-                      )}
-                    >
-                      {isSubmitting ? (
-                        <Icon name="Spinner" className="size-4 animate-spin" />
-                      ) : isZenMode ? (
-                        <Icon name="ArrowUp" className="size-4" />
-                      ) : (
-                        <Icon name="CornerDownLeft" className="size-4" />
-                      )}
-                    </Button>
-                  )}
-                </div>
+                    )}
+                  </div>
+                </ComposerActionsSlot>
               </div>
             </div>
           </PluginComposerViewProvider>
-        </div>
-      </div>
-      <div
-        className={COLLAPSING_GRID_CLASS}
-        style={{ gridTemplateRows: showVoiceActionGroup ? "1fr" : "0fr" }}
-      >
-        <div className="min-h-0 overflow-hidden">
-          {voice && showVoiceActionGroup ? (
-            <VoiceRecordingBar
-              state={isVoiceRecording ? "recording" : "transcribing"}
-              stream={voice.stream}
-              onConfirm={voice.stop}
-              onCancel={voice.cancel}
-            />
-          ) : null}
         </div>
       </div>
     </form>

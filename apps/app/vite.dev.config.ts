@@ -4,17 +4,20 @@ import { sharedViteConfig } from "./vite.config.js";
 
 const viteDevConfig = loadViteDevConfig();
 const devWebSocketBrowserHostPortDefine = JSON.stringify(
-  viteDevConfig.serverWsOrigin.port,
+  viteDevConfig.serverPort,
 );
 
 export default defineConfig({
   ...sharedViteConfig,
+  css: {
+    transformer: "lightningcss",
+  },
   define: {
-    // Connect directly to the server in dev because Vite's WS proxy does not
-    // handle upstream server restarts reliably.
     __BB_DEV_WS_BROWSER_HOST_PORT__: devWebSocketBrowserHostPortDefine,
+    __BB_DEV_APP_BROWSER_HOST_PORT__: JSON.stringify(viteDevConfig.appPort),
   },
   server: {
+    allowedHosts: [".ts.net"],
     host: viteDevConfig.appHost,
     port: viteDevConfig.appPort,
     proxy: {

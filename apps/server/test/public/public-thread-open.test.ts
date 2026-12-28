@@ -76,7 +76,6 @@ describe("public thread open", () => {
         },
       });
 
-      // Ephemeral: the thread row is untouched.
       expect(getThread(harness.db, thread.id)).toEqual(before);
     });
   });
@@ -198,7 +197,7 @@ describe("public thread open", () => {
       harness.deps.hub.registerClient(socket);
 
       const response = await postPaneAction(harness, thread.id, {
-        action: "maximize",
+        action: "spotlight",
       });
 
       expect(response.status).toBe(200);
@@ -207,9 +206,8 @@ describe("public thread open", () => {
         type: "thread-pane-action",
         projectId: project.id,
         threadId: thread.id,
-        action: "maximize",
+        action: "spotlight",
       });
     });
   });
-
 });

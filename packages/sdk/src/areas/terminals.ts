@@ -28,7 +28,6 @@ export interface TerminalEnvironmentScope {
 }
 
 export interface TerminalHostPathListScope {
-  /** Optional exact initial working-directory filter on the selected host. */
   cwd?: string;
   environmentId?: never;
   hostId: string;
@@ -37,7 +36,6 @@ export interface TerminalHostPathListScope {
 }
 
 export interface TerminalHostPathCreateScope {
-  /** Null starts in the selected host's home directory. */
   cwd: string | null;
   environmentId?: never;
   hostId: string;
@@ -120,11 +118,6 @@ export interface TerminalsArea {
   list(args: TerminalListArgs): Promise<TerminalListResult>;
   output(args: TerminalOutputArgs): Promise<TerminalOutputResult>;
   rename(args: TerminalRenameArgs): Promise<TerminalRenameResult>;
-  /**
-   * Replace a terminal with a shell at the same scope, size, and title.
-   * The original command is not replayed because terminal sessions do not
-   * persist launch commands. The replacement has a new terminal ID.
-   */
   restart(args: TerminalRestartArgs): Promise<TerminalRestartResult>;
   resize(args: TerminalResizeArgs): Promise<TerminalResizeResult>;
 }
@@ -196,23 +189,6 @@ function terminalOutputQuery(args: TerminalOutputArgs): TerminalOutputQuery {
     ...(args.limitChunks === undefined
       ? {}
       : { limitChunks: args.limitChunks }),
-  };
-}
-
-function restartScope(session: TerminalSession): TerminalCreateScope {
-  if (session.threadId !== null) {
-    return { kind: "thread", threadId: session.threadId };
-  }
-  if (session.environmentId !== null) {
-    return {
-      kind: "environment",
-      environmentId: session.environmentId,
-    };
-  }
-  return {
-    kind: "host_path",
-    hostId: session.hostId,
-    cwd: session.initialCwd,
   };
 }
 
@@ -291,20 +267,12 @@ export function createTerminalsArea(args: CreateSdkAreaArgs): TerminalsArea {
       );
     },
     async restart(input) {
-      const current = await get(input);
-      await transport.readJson(
-        transport.api.v1.terminals[":terminalId"].close.$post({
+      return transport.readJson(
+        transport.api.v1.terminals[":terminalId"].restart.$post({
           param: { terminalId: input.terminalId },
-          json: { mode: "force", reason: "user" },
+          json: {},
         }),
       );
-      return create({
-        cols: current.cols,
-        rows: current.rows,
-        scope: restartScope(current),
-        start: { mode: "shell" },
-        title: current.title,
-      });
     },
     async resize(input) {
       return transport.readJson(

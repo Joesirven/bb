@@ -1,6 +1,7 @@
 import {
   type CSSProperties,
   type MouseEventHandler,
+  type PointerEvent as ReactPointerEvent,
   type RefObject,
   useCallback,
   useEffect,
@@ -28,8 +29,15 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@bb/shared-ui/button";
-import { COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS } from "@bb/shared-ui/coarse-pointer-sizing";
 import { Icon } from "@bb/shared-ui/icon";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from "@bb/shared-ui/context-menu";
+import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import {
   OverflowFade,
   type OverflowFadeTone,
@@ -42,61 +50,93 @@ import {
   MACOS_WINDOW_NO_DRAG_CLASS,
 } from "@/lib/bb-desktop";
 import type {
-  SecondaryPanelFileTab,
+  SecondaryPanelRenderableTab,
   SecondaryPanelTabReorderHandler,
-} from "./secondaryPanelFileTab";
-export type { SecondaryPanelFileTab } from "./secondaryPanelFileTab";
+} from "./secondaryPanelTab";
 
-// Roughly one wide tab, so one click reveals the next tab without overshooting.
 const CHEVRON_SCROLL_STEP_PX = 140;
 
-// Slack so sub-pixel scroll offsets don't leave an overflow cue at a hard edge.
+const TAB_STRIP_SCROLL_BUTTON_CLASS =
+  "h-7 w-5 rounded-md p-0 [&_[data-icon-root]]:size-3.5 max-md:pointer-coarse:h-9 max-md:pointer-coarse:w-9 max-md:pointer-coarse:[&_[data-icon-root]]:size-5";
+
 const EDGE_EPSILON_PX = 1;
 
 export const SECONDARY_PANEL_TAB_STRIP_FADE_TONE: OverflowFadeTone = "sidebar";
 
+class InertTouchSensor extends TouchSensor {
+  static override setup(): () => void {
+    return () => {};
+  }
+}
+
 interface TabStripOverflowState {
-  /** Scrolled away from the left edge (content hidden to the left). */
+  hasOverflow: boolean;
   canScrollLeft: boolean;
-  /** More content remains to the right. */
   canScrollRight: boolean;
 }
 
 const INITIAL_OVERFLOW_STATE: TabStripOverflowState = {
+  hasOverflow: false,
   canScrollLeft: false,
   canScrollRight: false,
 };
 
 export interface SecondaryPanelTabStripProps {
-  fileTabs: SecondaryPanelFileTab[];
+  activeTabId: string | null;
+  tabs: readonly SecondaryPanelRenderableTab[];
+  onBeginTabDrag?: (
+    tabId: string,
+    event: ReactPointerEvent<HTMLElement>,
+  ) => void;
   onReorderTab: SecondaryPanelTabReorderHandler;
   usesDesktopChrome: boolean;
-  activeTreatment?: "fill" | "underline";
+  isPanelOpen: boolean;
 }
 
-interface SortableFileTabProps {
-  activeTreatment: "fill" | "underline";
+export type SecondaryPanelTabCloseScope = "self" | "others" | "right";
+
+export function secondaryPanelTabsToClose(
+  tabs: readonly SecondaryPanelRenderableTab[],
+  tabId: string,
+  scope: SecondaryPanelTabCloseScope,
+): SecondaryPanelRenderableTab[] {
+  const index = tabs.findIndex((tab) => tab.tab.id === tabId);
+  if (index === -1) {
+    return [];
+  }
+  const candidates =
+    scope === "self"
+      ? tabs.slice(index, index + 1)
+      : scope === "right"
+        ? tabs.slice(index + 1)
+        : tabs.filter((tab) => tab.tab.id !== tabId);
+  return candidates.filter((tab) => !tab.isPinned);
+}
+
+interface SortablePanelTabProps {
+  isActive: boolean;
   activeTabRef: RefObject<HTMLDivElement | null>;
+  contextMenuDisabled: boolean;
   dragDisabled: boolean;
   noDragClass: string | null;
-  tab: SecondaryPanelFileTab;
+  onCloseTabs: (tabId: string, scope: SecondaryPanelTabCloseScope) => void;
+  tabs: readonly SecondaryPanelRenderableTab[];
+  onBeginTabDrag?: (
+    tabId: string,
+    event: ReactPointerEvent<HTMLElement>,
+  ) => void;
+  tab: SecondaryPanelRenderableTab;
 }
 
-/**
- * The middle, horizontally-scrolling region of the secondary panel tab strip.
- *
- * Only the file tabs scroll; the leading Info/Diff controls and trailing
- * new-tab/panel controls stay anchored outside this component. Edge
- * fades and scroll buttons appear only on a side that has more tabs, and the
- * active tab is auto-scrolled into view on mount and whenever it changes
- * (covering pointer, keyboard, and programmatic selection).
- */
 export function SecondaryPanelTabStrip({
-  fileTabs,
+  activeTabId,
+  tabs,
+  onBeginTabDrag,
   onReorderTab,
   usesDesktopChrome,
-  activeTreatment = "fill",
+  isPanelOpen,
 }: SecondaryPanelTabStripProps) {
+  const stripRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLDivElement>(null);
@@ -105,12 +145,8 @@ export function SecondaryPanelTabStrip({
   const [overflow, setOverflow] = useState<TabStripOverflowState>(
     INITIAL_OVERFLOW_STATE,
   );
-  // Scroll capacity (max scrollLeft). Measured only on resize / tab-list change,
-  // never per scroll: reading scrollWidth/clientWidth in a scroll handler forces
-  // a synchronous reflow, which thrashes at narrow widths where every edge
-  // crossing (and its fade/chevron repaint) re-dirties layout. The scroll handler
-  // then reads only scrollLeft, which is cheap and doesn't flush layout.
   const maxScrollLeftRef = useRef(0);
+  const hasOverflowRef = useRef(false);
   const scrollFrameRef = useRef<number | null>(null);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const {
@@ -118,63 +154,63 @@ export function SecondaryPanelTabStrip({
     clearDragClickSuppressionSoon,
     consumeDragClickSuppression,
   } = useDragClickSuppression();
-  const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 4 } }),
-    useSensor(TouchSensor, {
-      activationConstraint: { delay: 200, tolerance: 6 },
-    }),
+  const dragDisabled = tabs.length < 2;
+  const mouseSensor = useSensor(MouseSensor, {
+    activationConstraint: { distance: 4 },
+  });
+  const touchSensor = useSensor(
+    isPanelOpen && !dragDisabled ? TouchSensor : InertTouchSensor,
+    { activationConstraint: { delay: 200, tolerance: 6 } },
   );
-  const tabIds = useMemo(() => fileTabs.map((tab) => tab.id), [fileTabs]);
-  const dragDisabled = fileTabs.length < 2;
+  const sensors = useSensors(mouseSensor, touchSensor);
+  const tabIds = useMemo(() => tabs.map((tab) => tab.tab.id), [tabs]);
   const draggingTab =
     draggingTabId === null
       ? null
-      : (fileTabs.find((tab) => tab.id === draggingTabId) ?? null);
+      : (tabs.find((tab) => tab.tab.id === draggingTabId) ?? null);
 
-  // Cheap: reads only scrollLeft (no layout flush) against the cached capacity.
   const applyEdgeFlags = useCallback(() => {
     const viewport = viewportRef.current;
     if (viewport === null) {
       return;
     }
     const maxScrollLeft = maxScrollLeftRef.current;
-    const isScrollable = maxScrollLeft > EDGE_EPSILON_PX;
+    const hasOverflow = hasOverflowRef.current;
+    const isScrollable = hasOverflow && maxScrollLeft > EDGE_EPSILON_PX;
     const { scrollLeft } = viewport;
     const canScrollLeft = isScrollable && scrollLeft > EDGE_EPSILON_PX;
     const canScrollRight =
       isScrollable && scrollLeft < maxScrollLeft - EDGE_EPSILON_PX;
-    // Return the existing state object when neither flag changed so React bails
-    // out of re-rendering. With the tab tree memoized, a real change only
-    // repaints the always-mounted edge fades/chevrons (an opacity toggle).
     setOverflow((prev) =>
+      prev.hasOverflow === hasOverflow &&
       prev.canScrollLeft === canScrollLeft &&
       prev.canScrollRight === canScrollRight
         ? prev
-        : { canScrollLeft, canScrollRight },
+        : { hasOverflow, canScrollLeft, canScrollRight },
     );
   }, []);
 
-  // Expensive (reads scrollWidth/clientWidth): run only on resize / tab change,
-  // then re-derive the edge flags from the fresh capacity.
   const measureCapacity = useCallback(() => {
+    const strip = stripRef.current;
     const viewport = viewportRef.current;
-    if (viewport === null) {
+    const content = contentRef.current;
+    if (strip === null || viewport === null || content === null) {
       return;
     }
-    maxScrollLeftRef.current = viewport.scrollWidth - viewport.clientWidth;
+    const hasOverflow =
+      content.scrollWidth > strip.clientWidth + EDGE_EPSILON_PX;
+    hasOverflowRef.current = hasOverflow;
+    maxScrollLeftRef.current = hasOverflow
+      ? Math.max(0, viewport.scrollWidth - viewport.clientWidth)
+      : 0;
     applyEdgeFlags();
   }, [applyEdgeFlags]);
 
-  // Track the viewport's own scrolling and both dimensions that determine its
-  // capacity. The content row can change intrinsic width without the viewport
-  // resizing (for example, when an async browser title replaces "Browser").
   useEffect(() => {
     const viewport = viewportRef.current;
     if (viewport === null) {
       return;
     }
-    // rAF-throttle: a trackpad fires a burst of scroll events; coalesce them into
-    // one edge-flag check per frame.
     const handleScroll = () => {
       if (scrollFrameRef.current !== null) {
         return;
@@ -186,6 +222,9 @@ export function SecondaryPanelTabStrip({
     };
     viewport.addEventListener("scroll", handleScroll, { passive: true });
     const resizeObserver = new ResizeObserver(measureCapacity);
+    if (stripRef.current !== null) {
+      resizeObserver.observe(stripRef.current);
+    }
     resizeObserver.observe(viewport);
     if (contentRef.current !== null) {
       resizeObserver.observe(contentRef.current);
@@ -200,34 +239,22 @@ export function SecondaryPanelTabStrip({
     };
   }, [applyEdgeFlags, measureCapacity]);
 
-  // The set of tabs can change width without resizing the viewport (open/close,
-  // rename), so re-measure capacity whenever the tab list changes.
   useEffect(() => {
     measureCapacity();
-  }, [fileTabs, measureCapacity]);
+  }, [tabs, measureCapacity]);
 
-  // A web-font swap changes the tabs' intrinsic width (and so scrollWidth)
-  // without resizing the viewport or changing the tab list, which would leave the
-  // cached capacity stale. Re-measure once fonts settle. (document.fonts is
-  // absent in jsdom, hence the optional chain.)
   useEffect(() => {
     void document.fonts?.ready?.then(() => measureCapacity());
   }, [measureCapacity]);
 
-  // Bring the active tab into view on mount and on every active-tab change. This
-  // is the single hook that covers click, keyboard focus, and programmatic
-  // selection. jsdom doesn't implement scrollIntoView, so guard the call.
-  const activeTabId = fileTabs.find((tab) => tab.isActive)?.id ?? null;
   useLayoutEffect(() => {
     const activeTabElement = activeTabRef.current;
     if (activeTabElement === null) {
       return;
     }
     activeTabElement.scrollIntoView({ inline: "nearest", block: "nearest" });
-  }, [activeTabId]);
+  }, [activeTabId, overflow.hasOverflow]);
 
-  // A scroll button can reach its edge while it has keyboard focus. Move focus
-  // before the button becomes an invisible, aria-hidden control.
   useLayoutEffect(() => {
     const focusedElement = document.activeElement;
     const activeTabButton =
@@ -253,23 +280,12 @@ export function SecondaryPanelTabStrip({
     }
   }, [overflow.canScrollLeft, overflow.canScrollRight]);
 
-  // A plain mouse wheel over the strip should move it sideways. React registers
-  // its onWheel listener as passive, so a synthetic handler can't call
-  // preventDefault; attach a non-passive native listener instead. Only consume
-  // the gesture (and suppress the page's vertical scroll) when the strip can
-  // actually move horizontally in the wheel's direction — at a horizontal edge
-  // we let the event bubble so the page keeps scrolling normally. Trackpad
-  // horizontal gestures arrive as deltaX and scroll natively, so only deltaY is
-  // translated here.
   useEffect(() => {
     const viewport = viewportRef.current;
     if (viewport === null) {
       return;
     }
     const handleWheel = (event: WheelEvent) => {
-      // Let native horizontal trackpad gestures scroll the strip themselves; only
-      // translate a primarily-vertical wheel into horizontal movement. (A mostly
-      // horizontal swipe can carry small deltaY noise — don't hijack it.)
       if (
         event.deltaY === 0 ||
         Math.abs(event.deltaX) >= Math.abs(event.deltaY)
@@ -288,7 +304,6 @@ export function SecondaryPanelTabStrip({
       if (!canScrollInWheelDirection) {
         return;
       }
-      // Clamp against the cached capacity instead of re-reading scrollWidth.
       viewport.scrollLeft = Math.min(
         maxScrollLeft,
         Math.max(0, scrollLeft + event.deltaY),
@@ -346,15 +361,27 @@ export function SecondaryPanelTabStrip({
     [consumeDragClickSuppression],
   );
 
+  const isCompactViewport = useIsCompactViewport();
+  const handleCloseTabs = useCallback(
+    (tabId: string, scope: SecondaryPanelTabCloseScope) => {
+      const tabsToClose = secondaryPanelTabsToClose(tabs, tabId, scope);
+      const closesActiveTab = tabsToClose.some(
+        (tab) => tab.tab.id === activeTabId,
+      );
+      if (scope !== "self" && closesActiveTab) {
+        tabs.find((tab) => tab.tab.id === tabId)?.onSelect();
+      }
+      for (const tab of tabsToClose) {
+        tab.onClose();
+      }
+    },
+    [activeTabId, tabs],
+  );
+
   const noDragClass = usesDesktopChrome ? MACOS_WINDOW_NO_DRAG_CLASS : null;
   const chevronNoDragClass = usesDesktopChrome
     ? MACOS_APP_REGION_NO_DRAG_CLASS
     : null;
-  // Memoize the sortable tab tree so the overflow-flag state — which flips every
-  // time you reach a scroll edge, i.e. constantly at narrow widths — re-renders
-  // only the edge controls, never the tabs. Without this, each edge
-  // crossing reconciles the whole list and re-runs useSortable for every tab,
-  // which is what kept narrow-width scrolling stuttery.
   const dndTabs = useMemo(
     () => (
       <DndContext
@@ -368,25 +395,28 @@ export function SecondaryPanelTabStrip({
           items={tabIds}
           strategy={horizontalListSortingStrategy}
         >
-          {fileTabs.map((tab) => (
-            <SortableFileTab
-              key={tab.id}
-              activeTreatment={activeTreatment}
+          {tabs.map((tab) => (
+            <SortablePanelTab
+              key={tab.tab.id}
               activeTabRef={activeTabRef}
+              contextMenuDisabled={isCompactViewport}
               dragDisabled={dragDisabled}
+              isActive={tab.tab.id === activeTabId}
               noDragClass={noDragClass}
+              onBeginTabDrag={onBeginTabDrag}
+              onCloseTabs={handleCloseTabs}
               tab={tab}
+              tabs={tabs}
             />
           ))}
         </SortableContext>
-        {/* The lifted tab follows the pointer on both axes and must not be
-            clipped by the viewport's `overflow` or stretch its scroll width, so
-            render it as a fixed-position clone portaled out of the strip rather
-            than translating the in-place tab. */}
         {createPortal(
           <DragOverlay className="cursor-grabbing">
             {draggingTab === null ? null : (
-              <FileTab tab={draggingTab} activeTreatment={activeTreatment} />
+              <PanelTab
+                isActive={draggingTab.tab.id === activeTabId}
+                tab={draggingTab}
+              />
             )}
           </DragOverlay>,
           document.body,
@@ -399,60 +429,23 @@ export function SecondaryPanelTabStrip({
       handleDragCancel,
       handleDragEnd,
       tabIds,
-      fileTabs,
+      tabs,
       dragDisabled,
+      isCompactViewport,
       noDragClass,
+      onBeginTabDrag,
+      handleCloseTabs,
       draggingTab,
-      activeTreatment,
+      activeTabId,
     ],
   );
 
   return (
-    // Hugs its tabs (no `flex-1`) and shrinks (`min-w-0`) to scroll them under
-    // the edge controls when they overflow. The New Tab button follows this
-    // viewport as an anchored sibling, so it stays visible at the trailing edge
-    // while overflowing tabs scroll beneath the fades.
     <div
+      ref={stripRef}
       data-testid="secondary-panel-tab-strip"
-      className="group relative flex min-w-0 items-center"
+      className="group relative flex min-w-0 items-center [&_[data-tab-pill-close]]:text-muted-foreground/70 [&_[data-tab-pill-close]:hover]:text-foreground [&_[data-tab-pill-close]_[data-icon-root]]:size-3"
     >
-      {/* Keep both overflow cues stationary while the tab content moves below
-          them. The buttons use the panel surface as a solid background, so tab
-          text cannot show through a button during a smooth scroll. */}
-      <OverflowFade
-        placement="left"
-        tone={SECONDARY_PANEL_TAB_STRIP_FADE_TONE}
-        className={cn(
-          "z-10",
-          overflow.canScrollLeft ? "opacity-100" : "opacity-0",
-        )}
-      />
-      <OverflowFade
-        placement="right"
-        tone={SECONDARY_PANEL_TAB_STRIP_FADE_TONE}
-        className={cn(
-          "z-10",
-          overflow.canScrollRight ? "opacity-100" : "opacity-0",
-        )}
-      />
-      <div
-        ref={viewportRef}
-        onClickCapture={handleClickCapture}
-        // No `scroll-smooth` here: wheel translation assigns scrollLeft directly
-        // (see the wheel handler), and CSS smooth-scroll would turn each wheel
-        // notch into its own ~150ms animation — the strip advances, sits frozen
-        // between notches, then jumps. Letting it track 1:1 matches native
-        // horizontal trackpad scrolling.
-        className="no-scrollbar min-w-0 overflow-x-auto overflow-y-hidden"
-      >
-        <div
-          ref={contentRef}
-          data-secondary-panel-tab-content
-          className="flex w-max items-center gap-1"
-        >
-          {dndTabs}
-        </div>
-      </div>
       <TabStripScrollButton
         buttonRef={leftScrollButtonRef}
         direction="left"
@@ -460,6 +453,40 @@ export function SecondaryPanelTabStrip({
         className={chevronNoDragClass}
         onClick={() => scrollByStep(-1)}
       />
+      <div data-secondary-panel-tab-scroll-region className="relative min-w-0">
+        <OverflowFade
+          placement="left"
+          tone={SECONDARY_PANEL_TAB_STRIP_FADE_TONE}
+          className={cn(
+            "z-10",
+            overflow.canScrollLeft ? "opacity-100" : "opacity-0",
+          )}
+        />
+        <OverflowFade
+          placement="right"
+          tone={SECONDARY_PANEL_TAB_STRIP_FADE_TONE}
+          className={cn(
+            "z-10",
+            overflow.canScrollRight ? "opacity-100" : "opacity-0",
+          )}
+        />
+        <div
+          ref={viewportRef}
+          onClickCapture={handleClickCapture}
+          className={cn(
+            "no-scrollbar min-w-0 overflow-x-auto overflow-y-hidden",
+            usesDesktopChrome && MACOS_APP_REGION_NO_DRAG_CLASS,
+          )}
+        >
+          <div
+            ref={contentRef}
+            data-secondary-panel-tab-content
+            className="flex w-max items-center gap-1"
+          >
+            {dndTabs}
+          </div>
+        </div>
+      </div>
       <TabStripScrollButton
         buttonRef={rightScrollButtonRef}
         direction="right"
@@ -471,26 +498,32 @@ export function SecondaryPanelTabStrip({
   );
 }
 
-function SortableFileTab({
-  activeTreatment,
+function SortablePanelTab({
   activeTabRef,
+  contextMenuDisabled,
   dragDisabled,
+  isActive,
   noDragClass,
+  onBeginTabDrag,
+  onCloseTabs,
   tab,
-}: SortableFileTabProps) {
+  tabs,
+}: SortablePanelTabProps) {
   const { isDragging, listeners, setNodeRef, transform, transition } =
     useSortable({
-      id: tab.id,
+      id: tab.tab.id,
       disabled: dragDisabled,
     });
+  const { onPointerDown: sortablePointerDown, ...sortableListeners } =
+    listeners ?? {};
   const setTabRef = useCallback(
     (element: HTMLDivElement | null) => {
       setNodeRef(element);
-      if (tab.isActive) {
+      if (isActive) {
         activeTabRef.current = element;
       }
     },
-    [activeTabRef, setNodeRef, tab.isActive],
+    [activeTabRef, isActive, setNodeRef],
   );
   const style = useMemo<CSSProperties>(
     () => ({
@@ -500,22 +533,57 @@ function SortableFileTab({
     [transform, transition],
   );
 
+  const tabId = tab.tab.id;
+  const canCloseSelf =
+    secondaryPanelTabsToClose(tabs, tabId, "self").length > 0;
+  const canCloseOthers =
+    secondaryPanelTabsToClose(tabs, tabId, "others").length > 0;
+  const canCloseRight =
+    secondaryPanelTabsToClose(tabs, tabId, "right").length > 0;
+
   return (
-    <div
-      ref={setTabRef}
-      style={style}
-      className={cn(
-        "shrink-0",
-        !dragDisabled && "cursor-grab active:cursor-grabbing",
-        // The lifted clone renders in the DragOverlay; fade the in-place source
-        // to a placeholder marking where the tab will land.
-        isDragging && "opacity-40",
-        noDragClass,
-      )}
-      {...listeners}
-    >
-      <FileTab tab={tab} activeTreatment={activeTreatment} />
-    </div>
+    <ContextMenu modal={false}>
+      <ContextMenuTrigger asChild disabled={contextMenuDisabled}>
+        <div
+          ref={setTabRef}
+          style={style}
+          className={cn(
+            "shrink-0",
+            !dragDisabled && "cursor-grab active:cursor-grabbing",
+            isDragging && "opacity-40",
+            noDragClass,
+          )}
+          onPointerDown={(event) => {
+            onBeginTabDrag?.(tabId, event);
+            sortablePointerDown?.(event);
+          }}
+          {...sortableListeners}
+        >
+          <PanelTab tab={tab} isActive={isActive} />
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent aria-label={`${tab.label} tab actions`}>
+        <ContextMenuItem
+          disabled={!canCloseSelf}
+          onSelect={() => onCloseTabs(tabId, "self")}
+        >
+          Close tab
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem
+          disabled={!canCloseOthers}
+          onSelect={() => onCloseTabs(tabId, "others")}
+        >
+          Close other tabs
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!canCloseRight}
+          onSelect={() => onCloseTabs(tabId, "right")}
+        >
+          Close tabs to the right
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 }
 
@@ -534,8 +602,7 @@ function TabStripScrollButton({
   className,
   onClick,
 }: TabStripScrollButtonProps) {
-  const label =
-    direction === "left" ? "Scroll tabs left" : "Scroll tabs right";
+  const label = direction === "left" ? "Scroll tabs left" : "Scroll tabs right";
   return (
     <Button
       ref={buttonRef}
@@ -547,9 +614,10 @@ function TabStripScrollButton({
       aria-label={label}
       onClick={onClick}
       className={cn(
-        "absolute z-20 shrink-0 bg-sidebar text-muted-foreground shadow-none hover:bg-surface-raised-solid hover:text-foreground focus-visible:bg-sidebar",
-        direction === "left" ? "left-0" : "right-0",
-        COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS,
+        "z-20 shrink-0 bg-sidebar text-muted-foreground/70 shadow-none hover:bg-surface-raised-solid hover:text-foreground focus-visible:bg-sidebar",
+        canScroll
+          ? TAB_STRIP_SCROLL_BUTTON_CLASS
+          : "h-7 w-0 overflow-hidden p-0 max-md:pointer-coarse:h-9",
         "transition-opacity",
         canScroll
           ? "pointer-events-auto opacity-100"
@@ -562,34 +630,35 @@ function TabStripScrollButton({
   );
 }
 
-function FileTab({
+function PanelTab({
   tab,
-  activeTreatment,
+  isActive,
 }: {
-  tab: SecondaryPanelFileTab;
-  activeTreatment: "fill" | "underline";
+  tab: SecondaryPanelRenderableTab;
+  isActive: boolean;
 }) {
   const title =
-    tab.statusLabel === null
-      ? tab.filename
-      : `${tab.filename} (${tab.statusLabel})`;
+    tab.statusLabel === null ? tab.label : `${tab.label} (${tab.statusLabel})`;
   return (
     <TabPill
-      label={tab.filename}
+      label={tab.label}
       leadingVisual={tab.leadingVisual}
       secondaryLabel={tab.statusLabel === null ? null : `(${tab.statusLabel})`}
       title={title}
-      isActive={tab.isActive}
-      activeTreatment={activeTreatment}
+      isActive={isActive}
       onSelect={tab.onSelect}
       labelMaxWidthClass="max-w-[160px]"
+      enlargeCloseTargetOnCoarsePointer={
+        tab.tab.kind === "workspace-file-preview" ||
+        tab.tab.kind === "host-file-preview" ||
+        tab.tab.kind === "thread-storage-file-preview"
+      }
       closeAction={
         tab.isPinned
           ? null
           : {
               onClose: tab.onClose,
-              closeLabel: `Close ${tab.filename}`,
-              closeTooltip: "Close tab",
+              closeLabel: `Close ${tab.label}`,
             }
       }
     />

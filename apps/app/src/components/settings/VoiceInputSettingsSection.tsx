@@ -9,12 +9,11 @@ import {
 } from "@bb/shared-ui/dropdown-menu";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@bb/shared-ui/tooltip";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@bb/shared-ui/tooltip";
-import { SettingsSection, SettingsWithControl } from "@/components/ui/settings-section";
+  SettingsSection,
+  SettingsWithControl,
+} from "@/components/ui/settings-section";
 import {
   useAudioInputDevices,
   type AudioInputDeviceOption,
@@ -23,6 +22,10 @@ import {
   useAudioInputDevicePreference,
   type PreferredAudioInputDeviceId,
 } from "@/lib/audio-input-device-preference";
+import {
+  SETTINGS_DROPDOWN_CONTENT_CLASS,
+  SETTINGS_DROPDOWN_TRIGGER_CLASS,
+} from "./settings-dropdown";
 
 interface VoiceInputSettingsSectionContentProps {
   devices: readonly AudioInputDeviceOption[];
@@ -34,10 +37,6 @@ interface VoiceInputSettingsSectionContentProps {
   preferredDeviceId: PreferredAudioInputDeviceId;
 }
 
-const SETTINGS_DROPDOWN_TRIGGER_CLASS =
-  "h-7 w-full justify-between border-border/60 bg-card px-2 text-xs sm:w-44";
-const SETTINGS_DROPDOWN_CONTENT_CLASS =
-  "min-w-[var(--radix-dropdown-menu-trigger-width)]";
 const SYSTEM_DEFAULT_MICROPHONE_LABEL = "System default";
 const MICROPHONE_SETTING_LABEL = "Microphone";
 
@@ -114,6 +113,7 @@ export function VoiceInputSettingsSectionContent({
   return (
     <SettingsSection
       title="Voice Input"
+      actionPlacement="inline"
       action={
         <Tooltip delayDuration={300} disableHoverableContent>
           <TooltipTrigger asChild>

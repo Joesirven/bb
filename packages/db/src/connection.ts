@@ -12,7 +12,7 @@ export interface SlowDbQueryLogFields {
 }
 
 export interface SlowDbQueryLogger {
-  debug(fields: SlowDbQueryLogFields, message: string): void;
+  info(fields: SlowDbQueryLogFields, message: string): void;
 }
 
 export interface CreateConnectionOptions {
@@ -41,11 +41,11 @@ interface TimedStatementOperationArgs<TValue> {
 }
 
 const DEFAULT_SLOW_DB_QUERY_LOG_THRESHOLD_MS = 100;
+export const SQLITE_CACHE_SIZE_KIB = 262_144;
+export const SQLITE_MMAP_SIZE_BYTES = 1_073_741_824;
+export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
 const MAX_LOGGED_SQL_LENGTH = 1_000;
 const SQL_TRUNCATION_SUFFIX = "...";
-// Keep ORM-generated quoted identifiers intact. SQLite accepts double-quoted
-// strings in some legacy cases, but broad redaction would erase table/column
-// names from Drizzle SQL and make the slow-query log much less useful.
 const SQL_STRING_LITERAL_PATTERN = /'(?:''|[^'])*'/gu;
 const SQL_WHITESPACE_PATTERN = /\s+/gu;
 
@@ -74,7 +74,7 @@ function runTimedStatementOperation<TValue>(
   } finally {
     const durationMs = performance.now() - startedAt;
     if (durationMs >= args.config.thresholdMs) {
-      args.config.logger.debug(
+      args.config.logger.info(
         {
           bindingArgumentCount: args.bindingArgumentCount,
           durationMs: roundDurationMs(durationMs),
@@ -145,8 +145,6 @@ function instrumentSqliteClient(
     return instrumentStatement(originalPrepare(source), source, config);
   }
 
-  // Drizzle and our data helpers all prepare statements through this client.
-  // Wrapping here instruments both ORM and raw prepared-statement call paths.
   Object.defineProperty(sqlite, "prepare", {
     configurable: true,
     value: prepare,
@@ -155,20 +153,18 @@ function instrumentSqliteClient(
 }
 
 export function createConnection(
-  dbPath: string = "bb.db",
+  source: string | Buffer = "bb.db",
   options: CreateConnectionOptions = {},
 ) {
-  const sqlite = new Database(dbPath);
+  const sqlite = new Database(source);
 
-  // Reclaim freed pages incrementally (via PRAGMA incremental_vacuum in the
-  // periodic maintenance sweep) instead of relying on a full-file VACUUM. This
-  // only takes effect for a brand-new database (set before any tables exist);
-  // existing databases convert on their next full VACUUM (see compactDatabase).
   sqlite.pragma("auto_vacuum = INCREMENTAL");
-  // Enable WAL mode for better concurrent read performance
   sqlite.pragma("journal_mode = WAL");
-  // Enable foreign keys
   sqlite.pragma("foreign_keys = ON");
+  sqlite.pragma("synchronous = NORMAL");
+  sqlite.pragma(`cache_size = -${SQLITE_CACHE_SIZE_KIB}`);
+  sqlite.pragma(`mmap_size = ${SQLITE_MMAP_SIZE_BYTES}`);
+  sqlite.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
   instrumentSqliteClient(sqlite, options);
 
   const db = drizzle({ client: sqlite, schema });

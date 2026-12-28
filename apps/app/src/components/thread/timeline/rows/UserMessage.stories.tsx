@@ -1,9 +1,12 @@
 import type { TimelineConversationAttachments } from "@bb/server-contract";
+import type { ThreadTimelinePluginMessageAction } from "@/components/thread/timeline/types";
 import type { PromptMentionResource, PromptTextMention } from "@bb/domain";
 import type { TimelineTitleLink } from "@bb/thread-view";
 import { renderTemplate } from "@bb/templates";
 import type { ReactNode } from "react";
 import { ConversationMessageContent } from "@/components/thread/timeline/ConversationMessageContent";
+import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
+import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 import {
   StoryDraftPromptBox,
   useStoryPromptDraft,
@@ -14,9 +17,6 @@ export default {
   title: "thread/timeline/rows/User Message",
 };
 
-// Match production: ThreadTimelinePane's PageShell content area caps at
-// 760px. Without it the message bubble stretches the full row width and
-// doesn't reflect what users see.
 interface TimelineStageProps {
   children: ReactNode;
   revealMessageActions?: boolean;
@@ -37,8 +37,6 @@ function TimelineStage({
   );
 }
 
-// Resolves placecats URLs (which are already absolute) and falls through for
-// project-relative paths the same way the production resolver would.
 const resolveImageSrc = (path: string) => path;
 
 function resolveThreadLink(link: TimelineTitleLink): string | null {
@@ -49,11 +47,28 @@ function resolveThreadLink(link: TimelineTitleLink): string | null {
 }
 
 const acceptedMessage = {
+  isGrouped: false,
   kind: "message" as const,
   status: "accepted" as const,
 };
-const pendingSteer = { kind: "steer" as const, status: "pending" as const };
-const acceptedSteer = { kind: "steer" as const, status: "accepted" as const };
+const RAW_THREAD_ID = "thr_dcwivn5n8w";
+const rawThreadIdTarget = makeThreadListEntry({
+  id: RAW_THREAD_ID,
+  projectId: "proj_demo",
+  title: "Raw thread ID mention target",
+  titleFallback: "Raw thread ID mention target",
+});
+const pendingSteer = {
+  isGrouped: false,
+  kind: "steer" as const,
+  status: "pending" as const,
+};
+const acceptedSteer = {
+  isGrouped: false,
+  kind: "steer" as const,
+  status: "accepted" as const,
+};
+const handleStoryMessageEdit = () => undefined;
 
 interface StoryMentionArgs {
   resource: PromptMentionResource;
@@ -77,8 +92,6 @@ function storyMention({
   };
 }
 
-// CollapsibleMessageText kicks in at > 15 pre-wrapped lines, so this fixture
-// crosses that threshold to exercise the Show more / Show less affordance.
 const longMarkdownText = `Audit \`apps/app/src/components/promptbox/FollowUpPromptBox.tsx\` for the same prop trims we did on the banner.
 
 Specifically I want you to look at:
@@ -521,13 +534,63 @@ export function Overview() {
   return (
     <StoryCard>
       <StoryRow
+        label="short with actions"
+        hint="a short accepted message keeps its bubble width when edit becomes available"
+      >
+        <TimelineStage revealMessageActions>
+          <ConversationMessageContent
+            role="user"
+            originKind={null}
+            initiator="user"
+            senderThreadId={null}
+            senderThreadTitle={null}
+            senderIsPluginSideChat={false}
+            systemMessageKind="unlabeled"
+            systemMessageSubject={null}
+            text="hi"
+            attachments={null}
+            mentions={[]}
+            turnRequest={acceptedMessage}
+            onAddToChat={handleAddToChat}
+            onEdit={handleStoryMessageEdit}
+          />
+        </TimelineStage>
+      </StoryRow>
+      <StoryRow
+        label="raw thread ID"
+        hint="known IDs become linked pills in prose and exact inline-code spans"
+      >
+        <ThreadTitleMentionResourcesProvider
+          sectionNamesById={new Map()}
+          projectNamesById={new Map()}
+          threadById={new Map([[RAW_THREAD_ID, rawThreadIdTarget]])}
+        >
+          <TimelineStage>
+            <ConversationMessageContent
+              role="user"
+              originKind={null}
+              initiator="user"
+              senderThreadId={null}
+              senderThreadTitle={null}
+              senderIsPluginSideChat={false}
+              systemMessageKind="unlabeled"
+              systemMessageSubject={null}
+              text={`Continue in ${RAW_THREAD_ID}; exact inline-code reference \`${RAW_THREAD_ID}\`.`}
+              attachments={null}
+              mentions={[]}
+              turnRequest={acceptedMessage}
+            />
+          </TimelineStage>
+        </ThreadTitleMentionResourcesProvider>
+      </StoryRow>
+      <StoryRow
         label="short (hover)"
         hint="production behavior — hover or focus the message to reveal actions"
       >
         <TimelineStage>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -546,7 +609,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -568,7 +631,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -591,7 +654,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -613,7 +676,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -635,7 +698,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -654,7 +717,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -677,7 +740,7 @@ export function Overview() {
         <TimelineStage revealMessageActions>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="user"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -707,7 +770,7 @@ export function Overview() {
         <TimelineStage>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="agent"
             resolveSegmentLinkHref={resolveThreadLink}
             senderThreadId="thr_ux3h8sxg65"
@@ -730,7 +793,7 @@ export function Overview() {
         <TimelineStage>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="agent"
             resolveSegmentLinkHref={resolveThreadLink}
             onTitleAction={() => () => undefined}
@@ -754,7 +817,7 @@ export function Overview() {
         <div className="flex w-full max-w-[760px] flex-col gap-3">
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="agent"
             resolveSegmentLinkHref={resolveThreadLink}
             senderThreadId="thr_h4u3fgr6be"
@@ -770,7 +833,7 @@ export function Overview() {
           />
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="system"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -792,7 +855,7 @@ export function Overview() {
         <TimelineStage>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="system"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -814,7 +877,7 @@ export function Overview() {
         <TimelineStage>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="system"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -836,7 +899,7 @@ export function Overview() {
         <TimelineStage>
           <ConversationMessageContent
             role="user"
-            childOrigin={null}
+            originKind={null}
             initiator="system"
             senderThreadId={null}
             senderThreadTitle={null}
@@ -855,6 +918,131 @@ export function Overview() {
   );
 }
 
+const overflowStoryActions: ThreadTimelinePluginMessageAction[] = [
+  {
+    key: "story/summarize",
+    pluginId: null,
+    icon: "Sparkles",
+    label: "Summarize",
+    onSelect: handleStoryMessageEdit,
+  },
+  {
+    key: "story/translate",
+    pluginId: null,
+    icon: "Globe",
+    label: "Translate",
+    onSelect: handleStoryMessageEdit,
+  },
+  {
+    key: "story/save",
+    pluginId: null,
+    icon: "Bookmark",
+    label: "Save to notes",
+    onSelect: handleStoryMessageEdit,
+  },
+];
+
+export function ActionOverflow() {
+  const promptDraft = useStoryPromptDraft();
+
+  return (
+    <StoryCard>
+      <StoryRow
+        label="short, one action"
+        hint="copy only — always fits inside the bubble"
+      >
+        <TimelineStage revealMessageActions>
+          <ConversationMessageContent
+            role="user"
+            originKind={null}
+            initiator="user"
+            senderThreadId={null}
+            senderThreadTitle={null}
+            senderIsPluginSideChat={false}
+            systemMessageKind="unlabeled"
+            systemMessageSubject={null}
+            text="Sounds good"
+            attachments={null}
+            mentions={[]}
+            turnRequest={acceptedMessage}
+          />
+        </TimelineStage>
+      </StoryRow>
+      <StoryRow
+        label="short, native actions"
+        hint="copy + edit + add-to-chat under a two-letter bubble"
+      >
+        <TimelineStage revealMessageActions>
+          <ConversationMessageContent
+            role="user"
+            originKind={null}
+            initiator="user"
+            senderThreadId={null}
+            senderThreadTitle={null}
+            senderIsPluginSideChat={false}
+            systemMessageKind="unlabeled"
+            systemMessageSubject={null}
+            text="Ok"
+            attachments={null}
+            mentions={[]}
+            turnRequest={acceptedMessage}
+            onAddToChat={promptDraft.addQuote}
+            onEdit={handleStoryMessageEdit}
+          />
+        </TimelineStage>
+      </StoryRow>
+      <StoryRow
+        label="short, native + plugin actions"
+        hint="six actions under a two-letter bubble"
+      >
+        <TimelineStage revealMessageActions>
+          <ConversationMessageContent
+            role="user"
+            originKind={null}
+            initiator="user"
+            senderThreadId={null}
+            senderThreadTitle={null}
+            senderIsPluginSideChat={false}
+            systemMessageKind="unlabeled"
+            systemMessageSubject={null}
+            text="Ok"
+            attachments={null}
+            mentions={[]}
+            turnRequest={acceptedMessage}
+            onAddToChat={promptDraft.addQuote}
+            onEdit={handleStoryMessageEdit}
+            pluginActions={overflowStoryActions}
+          />
+        </TimelineStage>
+      </StoryRow>
+      <StoryRow
+        label="long, native + plugin actions"
+        hint="a wide bubble fits every action inline"
+      >
+        <TimelineStage revealMessageActions>
+          <ConversationMessageContent
+            role="user"
+            originKind={null}
+            initiator="user"
+            senderThreadId={null}
+            senderThreadTitle={null}
+            senderIsPluginSideChat={false}
+            systemMessageKind="unlabeled"
+            systemMessageSubject={null}
+            text={longMarkdownText}
+            attachments={null}
+            mentions={[]}
+            turnRequest={acceptedMessage}
+            onAddToChat={promptDraft.addQuote}
+            onEdit={handleStoryMessageEdit}
+            pluginActions={overflowStoryActions}
+          />
+        </TimelineStage>
+      </StoryRow>
+    </StoryCard>
+  );
+}
+
 export function ParentChildSystemMessages() {
   return (
     <StoryCard>
@@ -866,7 +1054,7 @@ export function ParentChildSystemMessages() {
               initiator="system"
               senderThreadId={null}
               senderThreadTitle={null}
-              childOrigin={null}
+              originKind={null}
               senderIsPluginSideChat={false}
               resolveSegmentLinkHref={resolveThreadLink}
               systemMessageKind="unlabeled"

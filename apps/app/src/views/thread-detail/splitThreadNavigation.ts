@@ -12,13 +12,19 @@ import {
 } from "@/lib/split-layout";
 import { decideThreadDrop, type SplitZone } from "@/lib/split-drag";
 import type { PaneContent, SplitLayout } from "@/lib/split-layout";
+import { matchPath } from "react-router-dom";
 import {
+  APP_ROOT_ROUTE_PATH,
+  getPluginDetailRoutePath,
   getPluginPanelRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
+  PLUGIN_DETAIL_ROUTE_PATH,
+  PLUGIN_PANEL_ROUTE_PATH,
 } from "@/lib/route-paths";
 
 const FIRST_PANE_ID = "pane-1";
+const SPLITTABLE_THREAD_ROUTE_PATH = "/projects/:projectId/threads/:threadId";
 
 export function threadPaneContent(thread: ThreadRoutePathArgs): PaneContent {
   return {
@@ -41,9 +47,7 @@ export function createSinglePaneLayout(
   };
 }
 
-export function createSinglePaneContentLayout(
-  content: PaneContent,
-): SplitLayout {
+function createSinglePaneContentLayout(content: PaneContent): SplitLayout {
   return {
     root: { type: "pane", paneId: FIRST_PANE_ID, content },
     focusedPaneId: FIRST_PANE_ID,
@@ -57,6 +61,9 @@ export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "new-thread") {
     return getRootComposeRoutePath();
   }
+  if (content.kind === "plugin-detail") {
+    return getPluginDetailRoutePath({ pluginId: content.pluginId });
+  }
   return getPluginPanelRoutePath({
     pluginId: content.pluginId,
     path: content.panelPath,
@@ -64,7 +71,37 @@ export function paneContentRoute(content: PaneContent): string {
   });
 }
 
-/** Reconciles any splittable page route into the focused pane. */
+export function paneContentForPathname(pathname: string): PaneContent | null {
+  if (pathname === APP_ROOT_ROUTE_PATH) {
+    return { kind: "new-thread" };
+  }
+  const thread = matchPath(
+    { path: SPLITTABLE_THREAD_ROUTE_PATH, end: false },
+    pathname,
+  );
+  if (thread?.params.projectId && thread.params.threadId) {
+    return {
+      kind: "thread",
+      projectId: thread.params.projectId,
+      threadId: thread.params.threadId,
+    };
+  }
+  const detail = matchPath(PLUGIN_DETAIL_ROUTE_PATH, pathname);
+  if (detail?.params.pluginId) {
+    return { kind: "plugin-detail", pluginId: detail.params.pluginId };
+  }
+  const panel = matchPath(PLUGIN_PANEL_ROUTE_PATH, pathname);
+  if (panel?.params.pluginId && panel.params.panelPath) {
+    return {
+      kind: "plugin-panel",
+      pluginId: panel.params.pluginId,
+      panelPath: panel.params.panelPath,
+      subPath: panel.params["*"] ?? "",
+    };
+  }
+  return null;
+}
+
 export function reconcileLayoutForContent(
   layout: SplitLayout | null,
   content: PaneContent,
@@ -92,59 +129,10 @@ export function focusedPaneRoute(layout: SplitLayout): string | null {
   return focused === null ? null : paneContentRoute(focused.content);
 }
 
-/**
- * Folds an external route (initial load, sidebar click, deep link) into the
- * layout, per the binding navigation policy:
- *  - no layout yet => a single pane from the route;
- *  - the route thread is already open in a pane => focus that pane, never
- *    duplicate it;
- *  - otherwise => replace the focused pane's content, never dismantling the
- *    rest of the layout.
- * Returns the same reference when nothing changes so the driving effect stays
- * idempotent (no history spam, no render loop).
- */
-export function reconcileLayoutForRoute(
-  layout: SplitLayout | null,
-  thread: ThreadRoutePathArgs,
-): SplitLayout {
-  if (layout === null) {
-    return createSinglePaneLayout(thread);
-  }
-  const existing = findPaneByThread(
-    layout.root,
-    thread.projectId,
-    thread.threadId,
-  );
-  if (existing !== null) {
-    return layout.focusedPaneId === existing.paneId
-      ? layout
-      : setFocus(layout, existing.paneId);
-  }
-  const focused = findPane(layout.root, layout.focusedPaneId);
-  if (
-    focused !== null &&
-    focused.content.kind === "thread" &&
-    focused.content.projectId === thread.projectId &&
-    focused.content.threadId === thread.threadId
-  ) {
-    return layout;
-  }
-  return replacePaneContent(
-    layout,
-    layout.focusedPaneId,
-    threadPaneContent(thread),
-  );
-}
-
 function threadOpenSplitZone(split: ThreadOpenSplit): SplitZone {
   return split === "replace" ? "center" : split === "down" ? "bottom" : split;
 }
 
-/**
- * Applies a CLI/SDK thread-open intent to the current layout. This deliberately
- * routes through the same drop decision as sidebar dragging so already-open
- * threads focus, and edge splits at the pane cap coerce to replacement.
- */
 export function applyThreadOpenToLayout(
   layout: SplitLayout | null,
   thread: ThreadRoutePathArgs,
@@ -174,12 +162,12 @@ export function applyThreadOpenToLayout(
     : splitPane(layout, layout.focusedPaneId, decision.zone, content);
 }
 
-export interface ThreadPaneActionLayoutResult {
+interface ThreadPaneActionLayoutResult {
   layout: SplitLayout;
   maximizedPaneId: string | null;
+  dimInactiveSplits: boolean | null;
 }
 
-/** Apply one CLI/SDK pane action without creating or replacing pane content. */
 export function applyThreadPaneActionToLayout(
   layout: SplitLayout,
   maximizedPaneId: string | null,
@@ -188,16 +176,27 @@ export function applyThreadPaneActionToLayout(
 ): ThreadPaneActionLayoutResult {
   const pane = findPaneByThread(layout.root, thread.projectId, thread.threadId);
   if (pane === null || countPanes(layout.root) < 2) {
-    return { layout, maximizedPaneId };
+    return { layout, maximizedPaneId, dimInactiveSplits: null };
+  }
+  if (action === "spotlight" || action === "clear-spotlight") {
+    return {
+      layout:
+        layout.focusedPaneId === pane.paneId
+          ? layout
+          : setFocus(layout, pane.paneId),
+      maximizedPaneId,
+      dimInactiveSplits: action === "spotlight",
+    };
   }
   if (action === "restore") {
     return {
       layout,
       maximizedPaneId: maximizedPaneId === pane.paneId ? null : maximizedPaneId,
+      dimInactiveSplits: null,
     };
   }
   if (action === "toggle" && maximizedPaneId === pane.paneId) {
-    return { layout, maximizedPaneId: null };
+    return { layout, maximizedPaneId: null, dimInactiveSplits: null };
   }
   return {
     layout:
@@ -205,22 +204,6 @@ export function applyThreadPaneActionToLayout(
         ? layout
         : setFocus(layout, pane.paneId),
     maximizedPaneId: pane.paneId,
-  };
-}
-
-/**
- * The focused pane's thread as route args, or null when it isn't a thread pane.
- * Drives URL sync: the focused pane owns the address bar.
- */
-export function focusedThreadRoute(
-  layout: SplitLayout,
-): ThreadRoutePathArgs | null {
-  const focused = findPane(layout.root, layout.focusedPaneId);
-  if (focused === null || focused.content.kind !== "thread") {
-    return null;
-  }
-  return {
-    projectId: focused.content.projectId,
-    threadId: focused.content.threadId,
+    dimInactiveSplits: null,
   };
 }

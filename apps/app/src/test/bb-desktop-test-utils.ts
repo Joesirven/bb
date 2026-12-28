@@ -2,13 +2,12 @@ import type {
   BbDesktopApi,
   BbDesktopBrowserApi,
   BbDesktopInfo,
+  BbDesktopTrayActivateHandler,
+  BbDesktopTrayApi,
+  BbDesktopTraySetEnabledRequest,
+  BbDesktopTraySetStateRequest,
 } from "@bb/desktop-contract";
 
-/**
- * A no-op {@link BbDesktopBrowserApi} for tests that build a full
- * `BbDesktopApi` stub. The browser control surface is exercised separately; here
- * it just needs to satisfy the contract.
- */
 export function createNoopDesktopBrowserApi(): BbDesktopBrowserApi {
   return {
     attach() {},
@@ -18,23 +17,22 @@ export function createNoopDesktopBrowserApi(): BbDesktopBrowserApi {
     goForward() {},
     reload() {},
     stop() {},
+    focus() {},
     setBounds() {},
     setVisible() {},
+    setVisibleWithoutFocus() {},
     onState() {
       return () => {};
     },
     onOpenTab() {
       return () => {};
     },
+    onFocus() {
+      return () => {};
+    },
   };
 }
 
-/**
- * A full {@link BbDesktopApi} stub for tests that need `window.bbDesktop`. The
- * update/info methods echo `info`; theme and external-open are no-ops. Pass a
- * custom `browser` to exercise the browser control surface. Tests that drive
- * live info changes or assert on method spies build their own stub instead.
- */
 export function createBbDesktopApi(
   info: BbDesktopInfo,
   browser: BbDesktopBrowserApi = createNoopDesktopBrowserApi(),
@@ -55,4 +53,64 @@ export function createBbDesktopApi(
     setTheme() {},
     openExternalUrl() {},
   };
+}
+
+export interface FakeDesktopTrayApi extends BbDesktopTrayApi {
+  setStateCalls: BbDesktopTraySetStateRequest[];
+  clearCalls: { pluginId: string }[];
+  setEnabledCalls: BbDesktopTraySetEnabledRequest[];
+  emitActivated(pluginId: string, itemId: string | null): void;
+}
+
+export function createFakeDesktopTrayApi(): FakeDesktopTrayApi {
+  const handlers = new Set<BbDesktopTrayActivateHandler>();
+  const fake: FakeDesktopTrayApi = {
+    setStateCalls: [],
+    clearCalls: [],
+    setEnabledCalls: [],
+    setState(request) {
+      fake.setStateCalls.push(request);
+    },
+    clear(request) {
+      fake.clearCalls.push(request);
+    },
+    setEnabled(request) {
+      fake.setEnabledCalls.push(request);
+    },
+    onActivate(listener) {
+      handlers.add(listener);
+      return () => {
+        handlers.delete(listener);
+      };
+    },
+    emitActivated(pluginId, itemId) {
+      for (const handler of handlers) handler(pluginId, itemId);
+    },
+  };
+  return fake;
+}
+
+export function installBbDesktopWithTray(
+  platform: BbDesktopInfo["platform"],
+  tray: BbDesktopTrayApi,
+): void {
+  window.bbDesktop = {
+    ...createBbDesktopApi({
+      lastCheckedAt: null,
+      latestVersion: null,
+      pendingVersion: null,
+      platform,
+      updateAvailable: false,
+      updateDownloaded: false,
+      version: "0.0.0-test",
+    }),
+    experimental_tray: tray,
+  };
+}
+
+export function installBbDesktopWithOlderTray(
+  platform: BbDesktopInfo["platform"],
+  tray: Omit<BbDesktopTrayApi, "setEnabled">,
+): void {
+  installBbDesktopWithTray(platform, tray as BbDesktopTrayApi);
 }
